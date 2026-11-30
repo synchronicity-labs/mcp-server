@@ -42,3 +42,26 @@ export function collectorAcceptsReferral(schema: unknown): boolean {
     ),
   );
 }
+
+const eventsSchema = z.object({
+  properties: z.object({
+    events: z.object({
+      items: z.object({
+        oneOf: z.array(
+          z.object({ properties: z.object({ event: z.object({ const: z.string() }) }) }),
+        ),
+      }),
+    }),
+  }),
+});
+
+/** Whether the collector lists `event`; it rejects a whole batch holding one it doesn't. */
+export function collectorAcceptsEvent(schema: unknown, event: string): boolean {
+  const parsed = eventsSchema.safeParse(schema);
+  return (
+    parsed.success &&
+    parsed.data.properties.events.items.oneOf.some(
+      ({ properties }) => properties.event.const === event,
+    )
+  );
+}

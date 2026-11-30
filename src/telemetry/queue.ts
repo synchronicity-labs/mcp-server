@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { TelemetryMemory } from './memory.js';
 
 export type TelemetryEvent = {
-  event: 'mcp_session_initialized' | 'mcp_tool_called';
+  event: 'mcp_session_initialized' | 'mcp_tool_called' | 'mcp_skill_read';
   event_id: string;
   timestamp: string;
   properties: Record<string, unknown>;

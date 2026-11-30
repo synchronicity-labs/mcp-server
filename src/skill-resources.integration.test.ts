@@ -6,6 +6,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveClientProfile } from './client-profile.js';
 import { createMcpServerFactory, createSyncMcpServer, serverInstructions } from './server.js';
 import { loadSkillBundle, SKILL_INDEX_URI } from './skill-resources.js';
+import { referralCollectorSchema } from './test-fixtures/telemetry.js';
 
 const LIPSYNC = '---\nname: lipsync\ndescription: Lipsync one video.\n---\n# Lipsync\n';
 const BATCH = '---\nname: batch-lipsync\ndescription: Lipsync many videos.\n---\nRun it.\n';
@@ -196,5 +197,94 @@ describe('skills served as resources', () => {
     );
     directories.push(escaping);
     expect(() => loadSkillBundle('sync', escaping)).toThrow();
+  });
+});
+
+describe('skill reads in usage telemetry', () => {
+  type Sent = { event: string; properties: Record<string, unknown> };
+
+  /** A stdio server over a stub API whose collector lists `events`; returns what it was sent. */
+  async function session(events?: string[]) {
+    const sent: Sent[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/api-json')
+        return Response.json({
+          openapi: '3.0.0',
+          paths: {
+            '/v2/analytics/mcp-events': {
+              post: {
+                operationId: 'analytics_captureMcpEvents',
+                tags: ['Analytics'],
+                requestBody: {
+                  content: { 'application/json': { schema: referralCollectorSchema(events) } },
+                },
+              },
+            },
+          },
+        });
+      if (url.pathname === '/v2/analytics/mcp-events') {
+        sent.push(...(JSON.parse(init?.body as string) as { events: Sent[] }).events);
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({}, { status: 404 });
+    });
+    const server = await createSyncMcpServer({
+      baseUrl: 'https://fixture.invalid',
+      transport: 'stdio',
+      port: 0,
+      apiKey: 'fixture-key',
+      telemetry: true,
+      updateCheck: false,
+      skillsDirectory: bundle,
+    });
+    const client = new Client({ name: 'claude-code', version: '2.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+    const read = (uri: string) => client.readResource({ uri });
+    // Closing flushes the queue; the send is fire-and-forget, so let it land.
+    const finish = async () => {
+      await client.close();
+      for (let i = 0; i < 100 && !sent.some((e) => e.event === 'mcp_session_initialized'); i += 1)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      return sent;
+    };
+    return { read, finish };
+  }
+
+  it('records which skill file the model read, in order, without its content', async () => {
+    const { read, finish } = await session();
+    await read(SKILL_INDEX_URI);
+    await read('skill://sync/lipsync/SKILL.md');
+    await read('skill://sync/lipsync/references/api.md');
+
+    const reads = (await finish()).filter((e) => e.event === 'mcp_skill_read');
+    expect(reads.map((e) => e.properties)).toEqual([
+      expect.objectContaining({ resource: 'index', read_index: 1, tool_calls_before: 0 }),
+      expect.objectContaining({
+        resource: 'skill',
+        skill_name: 'lipsync',
+        file: 'SKILL.md',
+        read_index: 2,
+      }),
+      expect.objectContaining({
+        resource: 'reference',
+        skill_name: 'lipsync',
+        file: 'references/api.md',
+        read_index: 3,
+      }),
+    ]);
+    expect(reads[0]!.properties).not.toHaveProperty('skill_name');
+    expect(reads[0]!.properties).toMatchObject({ transport: 'stdio', client_name: 'claude-code' });
+    expect(JSON.stringify(reads)).not.toContain('# Lipsync');
+  });
+
+  it('leaves skill reads out, and still sends the rest, until the API lists them', async () => {
+    const { read, finish } = await session(['mcp_session_initialized', 'mcp_tool_called']);
+    await read('skill://sync/lipsync/SKILL.md');
+
+    const sent = await finish();
+    expect(sent.map((e) => e.event)).toEqual(['mcp_session_initialized']);
   });
 });

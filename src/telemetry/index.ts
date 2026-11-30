@@ -2,7 +2,7 @@ import { runWithAuth } from '../auth/async-context.js';
 import type { HttpClient } from '../http-client.js';
 import type { ParsedOperation } from '../openapi/types.js';
 import { TelemetryQueue } from './queue.js';
-import { collectorAcceptsReferral } from './referral.js';
+import { collectorAcceptsEvent, collectorAcceptsReferral } from './referral.js';
 
 export { TelemetrySession } from './session.js';
 export type { TelemetryQueue } from './queue.js';
@@ -52,14 +52,18 @@ export function createTelemetryQueue(
   const collector = operations.find(isMcpEventsOperation);
   if (!collector && !recheck) return undefined;
   let referral = collectorAcceptsReferral(collector?.requestBody?.schema);
+  let skillReads = collectorAcceptsEvent(collector?.requestBody?.schema, 'mcp_skill_read');
   const queue = new TelemetryQueue(
     (events, token) => {
+      // Until the API lists skill reads, they are left out rather than failing the batch.
+      const accepted = skillReads ? events : events.filter((e) => e.event !== 'mcp_skill_read');
+      if (!accepted.length) return Promise.resolve();
       const send = () =>
         http.request('post', MCP_EVENTS_PATH, {
           body: {
             events: referral
-              ? events
-              : events.map((event) => {
+              ? accepted
+              : accepted.map((event) => {
                   const properties = { ...event.properties };
                   delete properties.referral_source;
                   return { ...event, properties };
@@ -72,11 +76,12 @@ export function createTelemetryQueue(
     undefined,
     Boolean(collector),
   );
-  if (!referral && recheck) {
+  if (!(referral && skillReads) && recheck) {
     waitForCollector(recheck, recheckMs, (current) => {
       queue.activate();
       referral = collectorAcceptsReferral(current.requestBody?.schema);
-      return referral;
+      skillReads = collectorAcceptsEvent(current.requestBody?.schema, 'mcp_skill_read');
+      return referral && skillReads;
     });
   }
   return queue;
