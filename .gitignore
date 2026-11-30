@@ -1,6 +1,7 @@
 node_modules/
 chatgpt-dist/
 chatgpt-plugin-dist/
+skills-dist/
 dist/
 .cache/
 temp/

@@ -70,6 +70,12 @@ import { presentPriceCheck, withPriceCheck } from './price-check.js';
 import { generationContextKey, rememberGeneration } from './recent-generations.js';
 import { joinTextBlocks, keepsOneTextBlock } from './single-text-block.js';
 import {
+  loadSkillBundle,
+  registerSkillResources,
+  type SkillBundle,
+  skillInstruction,
+} from './skill-resources.js';
+import {
   applyEdits,
   DESCRIPTION_EDITS,
   INSTRUCTION_EDITS,
@@ -327,6 +333,7 @@ export function serverInstructions(
   feedback = false,
   update?: AvailableUpdate,
   toolsetNote = '',
+  skills?: SkillBundle,
 ): string {
   const { head, tail, whole } =
     profile.name === 'chatgpt'
@@ -336,6 +343,9 @@ export function serverInstructions(
         : FOR_MODEL_ONLY;
   // A note about this connection goes before the tail, where a client that cuts still reads it.
   const notes = [
+    // First, so Claude Code still keeps it beside every other note; the ChatGPT app's model
+    // cannot read resources, and its plugin package ships the same skills.
+    skills && profile.name !== 'chatgpt' && skillInstruction(skills),
     update && updateInstruction(update),
     toolsetNote,
     feedback && FEEDBACK_INSTRUCTIONS.trimEnd(),
@@ -1267,6 +1277,7 @@ function createProfiledServer(
   // What a hosted session's client declared at initialize; later requests of that session
   // run on servers that never see the handshake. Unset, the handshake itself answers.
   rendersCards?: boolean,
+  skills?: SkillBundle,
 ): McpServer {
   let profile: ClientProfile | undefined;
   let clientName: string | undefined = httpClientName;
@@ -1300,6 +1311,7 @@ function createProfiledServer(
         // The hosted server deploys on every merge, so only local installs report updates.
         config.transport === 'stdio' ? updateCheck?.available() : undefined,
         config.transport === 'stdio' ? toolsetInstruction(config.toolsets) : '',
+        skills,
       ),
     },
   );
@@ -1468,6 +1480,12 @@ function createProfiledServer(
         })),
     );
   }
+  // Every client may list and read the skills; they are plain text, not UI.
+  const skillResources = skills
+    ? registerSkillResources(skills, (name, uri, metadata, read) =>
+        server.registerResource(name, uri, metadata, read),
+      )
+    : [];
   let descriptors: Tool[] = [];
   server.server.setRequestHandler('tools/list', async () => {
     if (!profile) throw new Error('Complete MCP initialization before listing tools.');
@@ -1476,11 +1494,13 @@ function createProfiledServer(
     return { tools: await listedForAccount(descriptors, session, httpClient) };
   });
   server.server.setRequestHandler('resources/list', () => ({
-    resources: resources.filter((resource) => {
-      if (resource.name === 'sync-app') return getProfile().supportsAppUi;
-      if (CARD_RESOURCE_NAMES.has(resource.name)) return getProfile().supportsStatusCard;
-      return getProfile().supportsUploads;
-    }),
+    resources: resources
+      .filter((resource) => {
+        if (resource.name === 'sync-app') return getProfile().supportsAppUi;
+        if (CARD_RESOURCE_NAMES.has(resource.name)) return getProfile().supportsStatusCard;
+        return getProfile().supportsUploads;
+      })
+      .concat(skillResources),
   }));
   const onInitialized = server.server.oninitialized;
   server.server.oninitialized = () => {
@@ -1637,6 +1657,9 @@ export async function createSyncMcpServer(
     undefined,
     options.updateCheck,
     telemetry,
+    undefined,
+    undefined,
+    loadSkillBundle('sync', config.skillsDirectory),
   );
   if (queue && telemetry) recordStdioSession(server, config, queue, telemetry);
   return server;
@@ -1709,6 +1732,7 @@ export async function createMcpServerFactory(config: SyncMcpConfig): Promise<{
     chatgptApp,
   );
 
+  const skills = loadSkillBundle('sync', config.skillsDirectory);
   // Five presentation profiles at most (profileKey); never key this by untrusted client names.
   const sharedCatalog = {
     tools,
@@ -1737,6 +1761,7 @@ export async function createMcpServerFactory(config: SyncMcpConfig): Promise<{
         telemetry,
         mcpSessionId,
         rendersCards,
+        skills,
       ),
   };
 }

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { resolveChatgptRelease } from './chatgpt-release.js';
+import { DEFAULT_SKILLS_DIRECTORY } from './skill-resources.js';
 import { parseSpendConfirmation } from './spend-confirmation.js';
 import { resolveTelemetry } from './telemetry/index.js';
 import { parseToolsets, type Toolset } from './toolsets.js';
@@ -21,6 +22,8 @@ export type SyncMcpConfig = {
   telemetry?: boolean;
   /** stdio only: optional directory attribution; see docs/telemetry.md. */
   referralSource?: string;
+  /** The skills bundle served as skill:// resources (src/skill-resources.ts); unset serves none. */
+  skillsDirectory?: string;
   chatgptApp?: {
     directory: string;
     previousDirectories?: string[];
@@ -90,6 +93,7 @@ export function resolveConfig(overrides: Partial<SyncMcpConfig> = {}): SyncMcpCo
     toolsets: overrides.toolsets ?? parseToolsets(process.env.SYNC_MCP_TOOLSETS),
     telemetry: resolveTelemetry(overrides.telemetry, process.env),
     referralSource,
+    skillsDirectory: resolveSkillsDirectory(overrides),
     chatgptApp:
       overrides.chatgptApp ??
       (release
@@ -105,6 +109,10 @@ export function resolveConfig(overrides: Partial<SyncMcpConfig> = {}): SyncMcpCo
           }
         : undefined),
   };
+}
+
+function resolveSkillsDirectory(overrides: Partial<SyncMcpConfig>): string {
+  return overrides.skillsDirectory ?? process.env.SYNC_MCP_SKILLS_DIR ?? DEFAULT_SKILLS_DIRECTORY;
 }
 
 function resolveReferralSource(overrides: Partial<SyncMcpConfig>): string | undefined {

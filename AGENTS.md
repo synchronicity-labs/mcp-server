@@ -31,6 +31,7 @@ published version, so bump both versions in any PR that edits `server.json`.
 | `src/auth/` | OAuth proxy provider (SDK `server-legacy`), bearer verification, device auth for stdio |
 | `src/chatgpt-app.ts`, `deploy/chatgpt/` | Immutable ChatGPT UI releases built from sync-api-v2 `apps/chatgpt`; see `docs/chatgpt-release.md` |
 | `chatgpt-plugin/` | ChatGPT and Codex plugin package: manifest, listing copy, and `skills.source.json`, the pinned commit of [synchronicity-labs/skills](https://github.com/synchronicity-labs/skills) it packages skills from; see `docs/chatgpt-plugin.md` |
+| `src/skill-resources.ts`, `scripts/package-skills.mjs` | The pinned skills served as `skill://sync/<name>/<file>` resources and `skill://index.json`, from `skills-dist/` in the image and npm package; see `docs/skill-resources.md` |
 | `server.json` | MCP Registry listing: name, description, remote URL; `scripts/check-server-json.mjs` keeps it publishable |
 | `glama.json` | GitHub users who can claim and edit the [Glama](https://glama.ai/mcp/servers/synchronicity-labs/mcp-server) listing |
 | `scripts/` | Memory and session suites, UI packaging, monitor, post-deploy smoke check, pre-commit size check |
@@ -50,6 +51,7 @@ pnpm run test:memory      # session memory; add --burst for the burst scenario
 pnpm run test:memory:http
 pnpm run package:chatgpt && pnpm run verify:chatgpt-package
 pnpm run package:plugin && pnpm run verify:plugin   # plugin from the pinned skills commit
+pnpm run package:skills   # skills-dist/, the skills the server serves as resources
 pnpm run skills:update    # pin the skills repository's current main
 ```
 
@@ -77,7 +79,7 @@ already that large at `HEAD`. Lockfiles, snapshots, generated files and
 - **App-only tools stay out of model-only clients.** Studio bridge tools and widget-only tools (`ui.visibility` without `model`) are hidden, and refuse direct calls, outside the ChatGPT app.
 - **Limit requests by verified user or OAuth client, never by address alone.** ChatGPT and Claude.ai reach the server from a few shared egress addresses, so an address limit throttles all of their users together. Address limits count only rejected credentials.
 - **Sessions, upload tickets and token caches live in one process.** Do not add replicas without cross-pod routing.
-- **Skills live in synchronicity-labs/skills, not here.** Change a skill there, then bump the pin with `pnpm run skills:update`. Never add `SKILL.md` content to this repository.
+- **Skills live in synchronicity-labs/skills, not here.** Change a skill there, then bump the pin with `pnpm run skills:update`; the merge ships it as MCP resources and in the next plugin package. Never add `SKILL.md` content to this repository.
 - **Keep `undici` on the same major as Node's bundled undici.** The upload path hands an undici dispatcher to Node's built-in `fetch`.
 - **Server instructions are read from the top, and clients cut them.** ChatGPT and Codex are sure to have only the first 512 characters; Claude Code cuts at 4,096 (2,048 before v2.1.296). Keep `INSTRUCTIONS_OPENING` self-contained and under 512, rules that span tools in `INSTRUCTION_PARTS`, and guidance for one tool in that tool's description, not in `INSTRUCTION_TAIL`. `src/instruction-budget.test.ts` holds the limits.
 - **Fix lint findings rather than disabling them.** Unused disable directives fail lint. Files with their own complexity cap in `.oxlintrc.json` must not grow; split them instead, and remove a cap once the file meets the default of 20.
