@@ -11,6 +11,9 @@ package. It holds what only a new package version can change:
 - the skills, which come from
   [synchronicity-labs/skills](https://github.com/synchronicity-labs/skills)
 
+The hosted server also serves the same pinned skills as `skill://` resources;
+see `docs/skill-resources.md`.
+
 Tools and server instructions are not in the package. ChatGPT reads them from
 the live server when OpenAI scans it.
 

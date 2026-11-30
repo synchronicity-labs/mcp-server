@@ -99,6 +99,7 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run clean
           pnpm run build
+          pnpm run package:skills
 
       # Different versions publish in parallel, so the tag comes from what npm
       # has right now rather than from the version alone: `latest` only above

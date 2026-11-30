@@ -26,6 +26,7 @@
   "files": [
     "dist",
     "deploy/generation-status",
+    "skills-dist",
     "README.md",
     "AGENT_GUIDE.md",
     "LICENSE"
@@ -46,8 +47,9 @@
     "verify:chatgpt-package": "node scripts/verify-chatgpt-package.mjs",
     "package:plugin": "node scripts/package-plugin.mjs",
     "verify:plugin": "node scripts/verify-plugin-package.mjs",
+    "package:skills": "node scripts/package-skills.mjs",
     "skills:update": "node scripts/update-plugin-skills.mjs",
-    "clean": "rm -rf dist .cache",
+    "clean": "rm -rf dist .cache skills-dist",
     "dev": "tsc -b tsconfig.build.json --watch",
     "lint": "oxlint src scripts && oxfmt --check",
     "knip": "knip && knip --cycles",
@@ -58,7 +60,7 @@
     "test:memory:http": "node --expose-gc --max-old-space-size=512 scripts/verify-http-memory.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit --emitDeclarationOnly false",
-    "prepublishOnly": "pnpm run clean && pnpm run build",
+    "prepublishOnly": "pnpm run clean && pnpm run build && pnpm run package:skills",
     "test:browser": "vitest run --config vitest.browser.config.ts",
     "monitor:mcp": "node scripts/check-mcp.mjs",
     "prepare": "husky",

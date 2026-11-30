@@ -128,7 +128,7 @@ function checkSkill(folder, name) {
         throw new Error(`${path}/${file}: links to ${target}, which the skill does not contain.`);
     }
   }
-  return { ui, files };
+  return { ui, files, description: meta.description };
 }
 
 function withPolicy(ui, policy, name) {
@@ -142,11 +142,10 @@ function withPolicy(ui, policy, name) {
 }
 
 /**
- * Writes the plugin package to `out` from the checked-out skills repository at `checkout`.
- * Output depends only on the inputs, so two builds of one pin are byte-identical.
+ * The skills `source` ships from the checked-out skills repository at `checkout`, in listing
+ * order, each checked. Fails when the pin and the repository disagree about which skills exist.
  */
-export function packagePlugin({ root = ROOT, checkout, out = resolve(root, DEFAULT_OUT) }) {
-  const source = loadSource(root);
+export function planSkills(source, checkout) {
   const available = readdirSync(join(checkout, 'skills'), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name);
@@ -159,12 +158,23 @@ export function packagePlugin({ root = ROOT, checkout, out = resolve(root, DEFAU
     throw new Error(
       `${source.commit} adds ${unlisted.join(', ')}: ship or exclude each in ${SOURCE_FILE}.`,
     );
-
-  const plan = source.skills.map(({ name, policy }) => {
+  return source.skills.map(({ name, policy }) => {
     const folder = join(checkout, 'skills', name);
-    const { ui, files } = checkSkill(folder, name);
-    return { name, folder, files, ui: withPolicy(ui, policy, name) };
+    const { ui, files, description } = checkSkill(folder, name);
+    return { name, policy, folder, files, ui, description };
   });
+}
+
+/**
+ * Writes the plugin package to `out` from the checked-out skills repository at `checkout`.
+ * Output depends only on the inputs, so two builds of one pin are byte-identical.
+ */
+export function packagePlugin({ root = ROOT, checkout, out = resolve(root, DEFAULT_OUT) }) {
+  const source = loadSource(root);
+  const plan = planSkills(source, checkout).map((skill) => ({
+    ...skill,
+    ui: withPolicy(skill.ui, skill.policy, skill.name),
+  }));
 
   rmSync(out, { recursive: true, force: true });
   for (const file of PLUGIN_FILES) {

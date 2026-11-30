@@ -53,6 +53,8 @@ jobs:
       - name: Package the plugin from the pinned skills commit
         run: pnpm run package:plugin
       - run: pnpm run verify:plugin
+      - name: Package the served skills from the pinned skills commit
+        run: pnpm run package:skills
       - run: pnpm run test:memory:http
       - run: pnpm test --no-file-parallelism
       - run: pnpm test

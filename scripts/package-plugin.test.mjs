@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { fetchCommit, packagePlugin, unlistedTools } from './package-plugin.mjs';
+import { packageSkills } from './package-skills.mjs';
 
 function put(root, path, text, mode = 0o644) {
   mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -105,6 +106,29 @@ void test('packages whole skill folders from the pinned commit, byte for byte', 
   const again = packagePlugin({ root, checkout: checkoutOf(t, repo.url, repo.commit), out });
   assert.equal(again.digest, first.digest);
   assert.ok(statSync(join(out, 'skills/batch/scripts/run.py')).mode & 0o100);
+});
+
+void test('bundles the same pinned skills for the server to serve, without plugin metadata', (t) => {
+  const repo = skillsRepository(t, upstream);
+  const root = pluginRoot(t, repo.commit);
+  const out = join(root, 'skills-dist');
+  const manifest = packageSkills({ root, checkout: checkoutOf(t, repo.url, repo.commit), out });
+
+  assert.deepEqual(manifest, {
+    repository: 'https://github.com/synchronicity-labs/skills',
+    commit: repo.commit,
+    skills: [
+      { name: 'setup', description: 'Does setup.', files: ['SKILL.md', 'references/connect.md'] },
+      { name: 'batch', description: 'Does batch.', files: ['SKILL.md', 'scripts/run.py'] },
+    ],
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')), manifest);
+  assert.equal(
+    readFileSync(join(out, 'skills/setup/references/connect.md'), 'utf8'),
+    upstream['skills/setup/references/connect.md'],
+  );
+  assert.throws(() => statSync(join(out, 'skills/setup/agents/openai.yaml')));
+  assert.throws(() => statSync(join(out, 'skills/internal/SKILL.md')));
 });
 
 void test('refuses a commit the repository does not have', (t) => {

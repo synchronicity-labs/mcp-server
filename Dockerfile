@@ -1,8 +1,10 @@
 FROM node:26-trixie-slim AS build
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
+# git fetches the pinned skills commit for package:skills; only this stage has it.
 RUN apt-get update \
   && apt-get upgrade -y \
+  && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 # Node 26 images no longer ship Corepack, so install the pnpm version pinned in
 # package.json with the bundled npm.
@@ -15,6 +17,7 @@ COPY . .
 RUN [ -s .revision ] || echo unknown > .revision
 RUN pnpm run build
 RUN pnpm run package:chatgpt
+RUN pnpm run package:skills
 
 # Production dependencies only, installed apart from the build's dev tooling.
 FROM node:26-trixie-slim AS prod-deps
@@ -40,6 +43,7 @@ COPY --from=build /app/scripts/check-mcp.mjs ./scripts/check-mcp.mjs
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/.revision ./.revision
 COPY --from=build /app/chatgpt-dist ./chatgpt-dist
+COPY --from=build /app/skills-dist ./skills-dist
 COPY --from=build /app/deploy/generation-status ./deploy/generation-status
 
 # Strip tooling the runtime never uses but that AWS Inspector flags via the

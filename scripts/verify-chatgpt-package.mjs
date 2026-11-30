@@ -53,6 +53,17 @@ try {
     assert(contents[0]._meta.ui.csp.resourceDomains.includes('blob:'));
     console.log(`MCP served verified frontend ${release.commit}: ${digest}`);
   }
+  // The image serves the pinned skills (scripts/package-skills.mjs) as skill:// resources.
+  if (process.argv.includes('--require-image-config')) {
+    const { contents } = await client.readResource({ uri: 'skill://index.json' });
+    const { skills } = JSON.parse(contents[0].text);
+    assert(skills.length > 0, 'The image serves no skills.');
+    for (const { url } of skills) {
+      const skill = await client.readResource({ uri: url });
+      assert.match(skill.contents[0].text, /^---\nname: /);
+    }
+    console.log(`MCP served ${skills.length} skills: ${skills.map((s) => s.name).join(', ')}`);
+  }
 } finally {
   await client.close();
   await server.close();
