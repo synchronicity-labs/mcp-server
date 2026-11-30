@@ -44,6 +44,10 @@ export type SkillResource = {
   mimeType: string;
   size: number;
   text: string;
+  /** Unset for the index. */
+  skill?: string;
+  /** The file inside the skill, such as SKILL.md or references/api.md; unset for the index. */
+  file?: string;
 };
 
 export type SkillBundle = {
@@ -100,6 +104,7 @@ export function loadSkillBundle(
     description: string,
     text: string,
     mimeType = mimeTypeOf(uri),
+    location: { skill?: string; file?: string } = {},
   ): SkillResource => ({
     name,
     uri,
@@ -108,6 +113,7 @@ export function loadSkillBundle(
     mimeType,
     size: Buffer.byteLength(text),
     text,
+    ...location,
   });
 
   const skillFiles = manifest.skills.map((skill) =>
@@ -117,6 +123,8 @@ export function loadSkillBundle(
       `Skill: ${skill.name}`,
       skill.description,
       read(skill.name, 'SKILL.md'),
+      undefined,
+      { skill: skill.name, file: 'SKILL.md' },
     ),
   );
   const references = manifest.skills.flatMap((skill) =>
@@ -129,6 +137,8 @@ export function loadSkillBundle(
           `${skill.name}: ${file}`,
           `Part of the ${skill.name} skill. Read ${skillUri(skill.name, 'SKILL.md')} first; it says when to use this file.`,
           read(skill.name, file),
+          undefined,
+          { skill: skill.name, file },
         ),
       ),
   );
@@ -174,15 +184,24 @@ type RegisterResource = (
   read: () => { contents: { uri: string; mimeType: string; text: string }[] },
 ) => unknown;
 
-/** Registers the index and every skill file; returns their resources/list entries. */
-export function registerSkillResources(bundle: SkillBundle, register: RegisterResource) {
-  return [bundle.index, ...bundle.resources].map(
-    ({ name, uri, title, description, mimeType, size, text }) => {
-      const metadata = { title, description, mimeType, _meta: { size } };
-      register(name, uri, metadata, () => ({ contents: [{ uri, mimeType, text }] }));
-      return { name, uri, size, ...metadata };
-    },
-  );
+/**
+ * Registers the index and every skill file; returns their resources/list entries. `onRead`
+ * hears each read, such as for usage events; it must not throw.
+ */
+export function registerSkillResources(
+  bundle: SkillBundle,
+  register: RegisterResource,
+  onRead?: (resource: SkillResource) => void,
+) {
+  return [bundle.index, ...bundle.resources].map((resource) => {
+    const { name, uri, title, description, mimeType, size, text } = resource;
+    const metadata = { title, description, mimeType, _meta: { size } };
+    register(name, uri, metadata, () => {
+      onRead?.(resource);
+      return { contents: [{ uri, mimeType, text }] };
+    });
+    return { name, uri, size, ...metadata };
+  });
 }
 
 /**

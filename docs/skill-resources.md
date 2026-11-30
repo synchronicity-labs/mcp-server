@@ -46,3 +46,24 @@ its own skills by writing a bundle in the same layout
 (`manifest.json` plus `skills/<name>/<file>`), then calling
 `loadSkillBundle(namespace, directory)`, `registerSkillResources(bundle, register)`
 and `skillInstruction(bundle)`.
+
+## Skill reads
+
+Each read of a `skill://` resource records an `mcp_skill_read` usage event (`docs/telemetry.md`). It says which skill file, never its content.
+Skills installed on the person's machine (the ChatGPT and Codex plugin, `npx skills
+add`) never reach this server, so they are not counted.
+
+| Property | Meaning |
+| --- | --- |
+| `resource` | `index` (`skill://index.json`), `skill` (a `SKILL.md`) or `reference` (a file a skill links to) |
+| `skill_name` | The skill, such as `lipsync`; absent for the index |
+| `file` | The file inside the skill, such as `SKILL.md` or `references/api.md`; absent for the index |
+| `read_index` | 1 for the session's first skill read |
+| `tool_calls_before` | Tool calls the session made first; 0 means the model read it before acting |
+| `previous_tool` | The tool the session called last before this read |
+| `ms_since_session_start` | Milliseconds since the session started |
+
+The collector must list `mcp_skill_read` before the server sends it: the API refuses
+a whole batch with an event it doesn't know. Until then the server leaves skill
+reads out (counted as `skipped` in the runtime telemetry stats, never as `sent`) and keeps sending the rest, and it rechecks the schema every
+ten minutes, the same as for `referral_source` (`docs/telemetry.md`).

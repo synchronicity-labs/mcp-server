@@ -187,6 +187,30 @@ describe('TelemetrySession across sessions', () => {
       ['openai-mcp (codex)', '2025-11-25'],
     ]);
   });
+  it('counts every earlier call before a skill read, conversation-ordered ones too', async () => {
+    const { session, drain } = setup();
+    const telemetry = session('openai-mcp');
+    runWithAuth('token', 'openai-mcp', () => telemetry.skillRead({}), OWNER);
+    await call(telemetry, tool('voices_list'), {}, { 'openai/session': 'conversation-1' });
+    runWithAuth(
+      'token',
+      'openai-mcp',
+      () => telemetry.skillRead({ skill: 'lipsync', file: 'SKILL.md' }),
+      OWNER,
+    );
+    const reads = (await drain()).filter((e) => e.event === 'mcp_skill_read');
+    expect(reads.map((e) => e.properties)).toEqual([
+      expect.objectContaining({ resource: 'index', read_index: 1, tool_calls_before: 0 }),
+      expect.objectContaining({
+        resource: 'skill',
+        skill_name: 'lipsync',
+        read_index: 2,
+        tool_calls_before: 1,
+        previous_tool: 'voices_list',
+      }),
+    ]);
+    expect(reads[0]!.properties).not.toHaveProperty('previous_tool');
+  });
 });
 
 function background() {

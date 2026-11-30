@@ -1256,6 +1256,16 @@ function registerCardResources(
   });
 }
 
+/** Serves `skills` as skill:// resources, recording each read in the session's telemetry. */
+function registerSkills(server: McpServer, skills?: SkillBundle, telemetry?: TelemetrySession) {
+  if (!skills) return [];
+  return registerSkillResources(
+    skills,
+    (name, uri, metadata, read) => server.registerResource(name, uri, metadata, read),
+    telemetry && ((resource) => telemetry.skillRead(resource)),
+  );
+}
+
 function createProfiledServer(
   config: SyncMcpConfig,
   operations: ReturnType<typeof parseSpec>,
@@ -1481,11 +1491,7 @@ function createProfiledServer(
     );
   }
   // Every client may list and read the skills; they are plain text, not UI.
-  const skillResources = skills
-    ? registerSkillResources(skills, (name, uri, metadata, read) =>
-        server.registerResource(name, uri, metadata, read),
-      )
-    : [];
+  const skillResources = registerSkills(server, skills, telemetry);
   let descriptors: Tool[] = [];
   server.server.setRequestHandler('tools/list', async () => {
     if (!profile) throw new Error('Complete MCP initialization before listing tools.');

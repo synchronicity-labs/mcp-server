@@ -94,6 +94,10 @@ export class TelemetrySession {
   #callIndex = 0;
   #previousTool: string | undefined;
   #previousCallAt: number | undefined;
+  #skillReads = 0;
+  // Every call this session made, whichever way #sequence orders it, for skill reads.
+  #toolCalls = 0;
+  #lastTool: string | undefined;
   readonly #referralSource: string | undefined;
 
   constructor(
@@ -122,7 +126,7 @@ export class TelemetrySession {
   }
 
   #record(
-    event: 'mcp_session_initialized' | 'mcp_tool_called',
+    event: 'mcp_session_initialized' | 'mcp_tool_called' | 'mcp_skill_read',
     properties: Record<string, unknown>,
     owner?: string,
     token?: string,
@@ -180,6 +184,23 @@ export class TelemetrySession {
         ? JSON.stringify(['mcp_session_initialized', this.#client, properties])
         : undefined;
     this.#record('mcp_session_initialized', properties, owner, token, repeatKey);
+  }
+
+  /**
+   * A model read a skill:// resource. tool_calls_before says whether it read the skill before
+   * acting; the session's later tool calls show what the skill led to.
+   */
+  skillRead(resource: { skill?: string; file?: string }): void {
+    this.#skillReads += 1;
+    this.#record('mcp_skill_read', {
+      resource: !resource.skill ? 'index' : resource.file === 'SKILL.md' ? 'skill' : 'reference',
+      ...(resource.skill && { skill_name: resource.skill }),
+      ...(resource.file && { file: resource.file }),
+      read_index: capped(this.#skillReads, MAX_COUNT),
+      tool_calls_before: capped(this.#toolCalls, MAX_COUNT),
+      ...(this.#lastTool && { previous_tool: this.#lastTool }),
+      ms_since_session_start: capped(performance.now() - this.#started, MAX_GAP_MS),
+    });
   }
 
   /** Records a call that the SDK rejected before any handler ran. */
@@ -255,6 +276,8 @@ export class TelemetrySession {
    * background call; otherwise its place in this session.
    */
   #sequence(context: CallContext): Record<string, unknown> {
+    this.#toolCalls += 1;
+    this.#lastTool = context.tool;
     const at = performance.now();
     const started = { ms_since_session_start: capped(at - this.#started, MAX_GAP_MS) };
     const conversation = conversationId(context.meta);

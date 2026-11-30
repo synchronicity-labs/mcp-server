@@ -1,7 +1,8 @@
 # Usage telemetry
 
-The server records two kinds of event so we can see how people use sync. through
-their agents: when a session starts, and every tool call it makes. Events go to the
+The server records three kinds of event so we can see how people use sync. through
+their agents: when a session starts, every tool call it makes, and every skill it
+reads from the `skill://` resources (`docs/skill-resources.md`). Events go to the
 sync. API with the caller's own credential (`POST /v2/analytics/mcp-events`), and the
 API sends them to PostHog. They never contain prompts, scripts, file names, URLs,
 media, tokens, API keys or error messages.
@@ -20,6 +21,7 @@ body carries no user, organization or credential fields, and the API ignores any
 | Which tools, how reliable, how fast | `mcp_tool_called` | `tool_name`, `outcome`, `error_code`, `latency_ms` |
 | In what order | `mcp_tool_called` | `conversation_id` or `session_id`, then `call_index`, `previous_tool` |
 | What they ask for, without the content | `mcp_tool_called` | `args` facets, read as `properties.args.<field>` |
+| Which skills models read, and what they led to | `mcp_skill_read`, then `mcp_tool_called` | `skill_name`, `resource`, `tool_calls_before`; join on `session_id` |
 | Connect to generation result | both, then the API's `generation_completed` and `generation_failed` | `generation_id` |
 
 ## Events
@@ -115,6 +117,11 @@ carries an `idempotencyKey` and `background` otherwise.
 - `timeout`: the API did not answer in time.
 - `cancelled`: the client cancelled the call.
 - `tool_error`: anything else, usually a bug in this server.
+
+### `mcp_skill_read`
+
+A model read a `skill://` resource: which skill file, never its content. Fields and
+rollout: [Skill reads](skill-resources.md#skill-reads).
 
 ### Argument facets
 

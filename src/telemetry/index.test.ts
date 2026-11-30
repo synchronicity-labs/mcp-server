@@ -133,4 +133,31 @@ describe('createTelemetryQueue', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(http.request.mock.calls[1]?.[2]?.body).toEqual({ events: [event] });
   });
+
+  it('starts sending skill reads once the API lists them, without a restart', async () => {
+    vi.useFakeTimers();
+    const http = mockHttp();
+    const before = collector(
+      referralCollectorSchema(['mcp_session_initialized', 'mcp_tool_called']),
+    );
+    const recheck = vi.fn().mockResolvedValue(supported);
+    const queue = createTelemetryQueue(true, [before], http, recheck, 1000)!;
+    const skillRead: TelemetryEvent = { ...event, event: 'mcp_skill_read', event_id: 's1' };
+    queue.record('owner', 'token', skillRead);
+    queue.flush();
+    await vi.advanceTimersByTimeAsync(0);
+    // Left out before queueing while the API would refuse it, and counted apart from sent.
+    expect(http.request).not.toHaveBeenCalled();
+    expect(queue.stats()).toMatchObject({ queued: 0, sent: 0, skipped: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    queue.record('owner', 'token', { ...skillRead, event_id: 's2' });
+    queue.flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(http.request.mock.calls[0]?.[2]?.body).toEqual({
+      events: [{ ...skillRead, event_id: 's2' }],
+    });
+    expect(queue.stats()).toMatchObject({ sent: 1, skipped: 1 });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(recheck).toHaveBeenCalledTimes(1);
+  });
 });
