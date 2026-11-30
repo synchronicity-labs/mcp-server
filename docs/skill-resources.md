@@ -12,9 +12,13 @@ skills without installing anything:
   `references/api.md` or `scripts/sync_batch.py`. `agents/openai.yaml` is
   Codex plugin metadata and is not served.
 
-Every client profile lists and reads them. The server instructions name them
-for every client but the ChatGPT app, whose model cannot read resources and
-which gets the same skills from the plugin package.
+Every client profile lists and reads them. For every client but the ChatGPT
+app, whose model cannot read resources and which gets the same skills from the
+plugin package, the instructions carry a 90-character pointer to them as the
+first connection note. It names no skill: Claude Code keeps only 4,096
+characters, and a local install with an update notice, the toolset note and
+feedback leaves about 100 of them (`src/instruction-budget.test.ts`). The
+index lists every skill and when to use it.
 
 ## One source
 
@@ -41,4 +45,4 @@ serves no skills.
 its own skills by writing a bundle in the same layout
 (`manifest.json` plus `skills/<name>/<file>`), then calling
 `loadSkillBundle(namespace, directory)`, `registerSkillResources(bundle, register)`
-and `skillInstruction(bundle, subject)`.
+and `skillInstruction(bundle)`.

@@ -146,7 +146,7 @@ describe('skills served as resources', () => {
     try {
       const instructions = client.getInstructions() ?? '';
       expect(instructions).toContain(
-        'skill://sync/<name>/SKILL.md, where <name> is lipsync, batch-lipsync.',
+        "Read a workflow's skill first: skill://sync/<name>/SKILL.md, listed in skill://index.json.",
       );
       // Claude Code keeps the first 4,096 characters (src/instruction-budget.test.ts).
       expect(instructions.indexOf(SKILL_INDEX_URI)).toBeLessThan(4096);

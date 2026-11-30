@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { resolveClientProfile } from './client-profile.js';
 import { INSTRUCTIONS_OPENING, serverInstructions } from './server.js';
+import type { SkillBundle } from './skill-resources.js';
 import { toolsetInstruction } from './toolsets.js';
+
+// The pointer names no skill, so the bundle's contents don't change its length.
+const skills = { namespace: 'sync', skills: [] } as unknown as SkillBundle;
 
 // How much of a server's instructions each client is sure to hand its model. ChatGPT and
 // Codex: the first 512 characters. Claude Code: 4,096, and 2,048 before v2.1.296.
@@ -64,8 +68,14 @@ describe('server instructions fit what clients keep', () => {
       true,
       { current: '0.3.24', latest: '0.3.25' },
       toolsets,
+      skills,
     );
-    for (const note of ['version 0.3.25 is available', toolsets, 'call feedback_send once']) {
+    for (const note of [
+      'listed in skill://index.json.',
+      'version 0.3.25 is available',
+      toolsets,
+      'call feedback_send once',
+    ]) {
       const end = endOf(instructions, note);
       expect(end, note).toBeGreaterThan(0);
       expect(end, note).toBeLessThan(CLAUDE_CODE);

@@ -343,11 +343,12 @@ export function serverInstructions(
         : FOR_MODEL_ONLY;
   // A note about this connection goes before the tail, where a client that cuts still reads it.
   const notes = [
+    // First, so Claude Code still keeps it beside every other note; the ChatGPT app's model
+    // cannot read resources, and its plugin package ships the same skills.
+    skills && profile.name !== 'chatgpt' && skillInstruction(skills),
     update && updateInstruction(update),
     toolsetNote,
     feedback && FEEDBACK_INSTRUCTIONS.trimEnd(),
-    // The ChatGPT app's model cannot read resources; its plugin package ships the same skills.
-    skills && profile.name !== 'chatgpt' && skillInstruction(skills, 'sync.'),
   ]
     .filter(Boolean)
     .map((note) => `${String(note)} `)

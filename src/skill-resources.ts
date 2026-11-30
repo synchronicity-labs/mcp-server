@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
@@ -87,7 +87,10 @@ export function loadSkillBundle(
   const skillUri = (skill: string, file: string) => `skill://${namespace}/${skill}/${file}`;
   const read = (skill: string, file: string) => {
     const path = resolve(root, skill, file);
-    if (!path.startsWith(`${root}/`)) throw new Error(`${skill}/${file} is outside the bundle.`);
+    // relative() rather than a prefix check, so Windows separators pass too.
+    const within = relative(root, path);
+    if (!within || isAbsolute(within) || within.split(/[\\/]/)[0] === '..')
+      throw new Error(`${skill}/${file} is outside the bundle.`);
     return readFileSync(path, 'utf8');
   };
   const entry = (
@@ -183,10 +186,9 @@ export function registerSkillResources(bundle: SkillBundle, register: RegisterRe
 }
 
 /**
- * One sentence for the server instructions naming each skill's resource, for a model that
- * can read resources. `subject` names whose workflows they are, such as "sync.".
+ * The pointer the server instructions carry, for a model that can read resources. It names
+ * no skill: clients cut long instructions, and the index lists every skill and when to use it.
  */
-export function skillInstruction(bundle: SkillBundle, subject: string): string {
-  const names = bundle.skills.map((skill) => skill.name).join(', ');
-  return `Step-by-step guides (skills) for ${subject} workflows are MCP resources. Before a workflow, read its guide unless a skill of the same name is already installed: skill://${bundle.namespace}/<name>/SKILL.md, where <name> is ${names}. ${SKILL_INDEX_URI} says when to use each.`;
+export function skillInstruction(bundle: SkillBundle): string {
+  return `Read a workflow's skill first: skill://${bundle.namespace}/<name>/SKILL.md, listed in ${SKILL_INDEX_URI}.`;
 }
