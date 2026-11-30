@@ -146,8 +146,9 @@ describe('createTelemetryQueue', () => {
     queue.record('owner', 'token', skillRead);
     queue.flush();
     await vi.advanceTimersByTimeAsync(0);
-    // A batch holding only skill reads is not sent at all while the API would refuse it.
+    // Left out before queueing while the API would refuse it, and counted apart from sent.
     expect(http.request).not.toHaveBeenCalled();
+    expect(queue.stats()).toMatchObject({ queued: 0, sent: 0, skipped: 1 });
     await vi.advanceTimersByTimeAsync(1000);
     queue.record('owner', 'token', { ...skillRead, event_id: 's2' });
     queue.flush();
@@ -155,6 +156,7 @@ describe('createTelemetryQueue', () => {
     expect(http.request.mock.calls[0]?.[2]?.body).toEqual({
       events: [{ ...skillRead, event_id: 's2' }],
     });
+    expect(queue.stats()).toMatchObject({ sent: 1, skipped: 1 });
     await vi.advanceTimersByTimeAsync(5000);
     expect(recheck).toHaveBeenCalledTimes(1);
   });

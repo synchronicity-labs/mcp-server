@@ -55,15 +55,12 @@ export function createTelemetryQueue(
   let skillReads = collectorAcceptsEvent(collector?.requestBody?.schema, 'mcp_skill_read');
   const queue = new TelemetryQueue(
     (events, token) => {
-      // Until the API lists skill reads, they are left out rather than failing the batch.
-      const accepted = skillReads ? events : events.filter((e) => e.event !== 'mcp_skill_read');
-      if (!accepted.length) return Promise.resolve();
       const send = () =>
         http.request('post', MCP_EVENTS_PATH, {
           body: {
             events: referral
-              ? accepted
-              : accepted.map((event) => {
+              ? events
+              : events.map((event) => {
                   const properties = { ...event.properties };
                   delete properties.referral_source;
                   return { ...event, properties };
@@ -75,6 +72,8 @@ export function createTelemetryQueue(
     },
     undefined,
     Boolean(collector),
+    // Until the API lists skill reads, they are left out rather than failing the batch.
+    (event) => skillReads || event.event !== 'mcp_skill_read',
   );
   if (!(referral && skillReads) && recheck) {
     waitForCollector(recheck, recheckMs, (current) => {

@@ -95,6 +95,9 @@ export class TelemetrySession {
   #previousTool: string | undefined;
   #previousCallAt: number | undefined;
   #skillReads = 0;
+  // Every call this session made, whichever way #sequence orders it, for skill reads.
+  #toolCalls = 0;
+  #lastTool: string | undefined;
   readonly #referralSource: string | undefined;
 
   constructor(
@@ -194,8 +197,8 @@ export class TelemetrySession {
       ...(resource.skill && { skill_name: resource.skill }),
       ...(resource.file && { file: resource.file }),
       read_index: capped(this.#skillReads, MAX_COUNT),
-      tool_calls_before: capped(this.#callIndex, MAX_COUNT),
-      ...(this.#previousTool && { previous_tool: this.#previousTool }),
+      tool_calls_before: capped(this.#toolCalls, MAX_COUNT),
+      ...(this.#lastTool && { previous_tool: this.#lastTool }),
       ms_since_session_start: capped(performance.now() - this.#started, MAX_GAP_MS),
     });
   }
@@ -273,6 +276,8 @@ export class TelemetrySession {
    * background call; otherwise its place in this session.
    */
   #sequence(context: CallContext): Record<string, unknown> {
+    this.#toolCalls += 1;
+    this.#lastTool = context.tool;
     const at = performance.now();
     const started = { ms_since_session_start: capped(at - this.#started, MAX_GAP_MS) };
     const conversation = conversationId(context.meta);

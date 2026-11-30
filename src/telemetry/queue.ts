@@ -13,7 +13,14 @@ export type TelemetrySend = (
   token: string | undefined,
 ) => Promise<unknown>;
 
-export type TelemetryStats = { queued: number; sent: number; dropped: number; failed: number };
+/** `skipped` counts events the API doesn't collect yet, left out before sending. */
+export type TelemetryStats = {
+  queued: number;
+  sent: number;
+  dropped: number;
+  failed: number;
+  skipped: number;
+};
 
 type Bucket = { token: string | undefined; events: TelemetryEvent[] };
 
@@ -28,7 +35,7 @@ export class TelemetryQueue {
   /** Call order and repeat checks that outlive a single session. */
   readonly memory = new TelemetryMemory();
   readonly #buckets = new Map<string, Bucket>();
-  readonly #stats: TelemetryStats = { queued: 0, sent: 0, dropped: 0, failed: 0 };
+  readonly #stats: TelemetryStats = { queued: 0, sent: 0, dropped: 0, failed: 0, skipped: 0 };
   // Sends run outside the recording request, so its organization and analytics headers stay out.
   readonly #detached = AsyncLocalStorage.snapshot();
   #size = 0;
@@ -42,6 +49,7 @@ export class TelemetryQueue {
     private readonly send: TelemetrySend,
     private readonly limits = LIMITS,
     active = true,
+    private readonly accepts: (event: TelemetryEvent) => boolean = () => true,
   ) {
     this.#active = active;
   }
@@ -56,6 +64,10 @@ export class TelemetryQueue {
 
   record(owner: string, token: string | undefined, event: TelemetryEvent): void {
     if (!this.#active) return;
+    if (!this.accepts(event)) {
+      this.#stats.skipped += 1;
+      return;
+    }
     if (this.#size >= this.limits.maxEvents) {
       this.#stats.dropped += 1;
       return;

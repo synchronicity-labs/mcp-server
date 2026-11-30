@@ -49,7 +49,7 @@ and `skillInstruction(bundle)`.
 
 ## Skill reads
 
-Each read records an `mcp_skill_read` usage event (`docs/telemetry.md`). A model read a `skill://` resource. It says which skill file, never its content.
+Each read of a `skill://` resource records an `mcp_skill_read` usage event (`docs/telemetry.md`). It says which skill file, never its content.
 Skills installed on the person's machine (the ChatGPT and Codex plugin, `npx skills
 add`) never reach this server, so they are not counted.
 
@@ -65,5 +65,5 @@ add`) never reach this server, so they are not counted.
 
 The collector must list `mcp_skill_read` before the server sends it: the API refuses
 a whole batch with an event it doesn't know. Until then the server leaves skill
-reads out of each batch and keeps sending the rest, and it rechecks the schema every
+reads out (counted as `skipped` in the runtime telemetry stats, never as `sent`) and keeps sending the rest, and it rechecks the schema every
 ten minutes, the same as for `referral_source` (`docs/telemetry.md`).
