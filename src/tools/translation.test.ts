@@ -3,6 +3,7 @@ import type { HttpClient } from '../http-client.js';
 import { ApiRequestError } from '../http-client.js';
 import { parseSpec } from '../openapi/parser.js';
 import { projectId, translationInput, translationSpec } from '../test-fixtures/translation.js';
+import { HUMAN_FACE_CHECK } from './lipsync-shots.js';
 import { createTranslationTools } from './translation.js';
 
 function fixture(request = vi.fn<HttpClient['request']>(async () => ({ id: projectId }))) {
@@ -143,6 +144,11 @@ describe('combined translation generation', () => {
     );
     await expect(tool.handler(translationInput, { signal: controller.signal })).rejects.toThrow();
     expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  // Dubs of a panda and cartoon faces ended REJECTED or NO_OP (agent reports, 11-28 to 11-30).
+  it('says before a paid dub that lipsync needs a human or human-like face', () => {
+    expect(fixture().tool.description).toContain(HUMAN_FACE_CHECK);
   });
 
   it('does not advertise translation when the upstream contract is missing', () => {

@@ -50,6 +50,10 @@ export const generationReadOutputSchema = {
     .describe(
       'Only while it still runs past generationEstimate.supportAt (since): it is delayed and may be stuck. Follow nextStep: stop waiting, tell the user, and never create it again.',
     ),
+  retryNote: z
+    .string()
+    .optional()
+    .describe('Only on REJECTED or NO_OP: what a retry needs. Follow it before trying again.'),
   progress: z
     .record(z.string(), z.unknown())
     .optional()

@@ -376,9 +376,9 @@ describe('SERVER_INSTRUCTIONS', () => {
   });
 
   it('tells only the ChatGPT app to have generated images downloaded and attached', () => {
-    expect(serverInstructions(resolveClientProfile('openai-mcp'))).toContain(
-      'ask them to download it and attach it to the chat',
-    );
+    const chatgpt = serverInstructions(resolveClientProfile('openai-mcp'));
+    expect(chatgpt).toContain('ask them to download it and attach it to the chat');
+    expect(chatgpt).toContain('Do not trim or convert media in the sandbox first.');
     for (const client of ['openai-mcp (codex)', 'claude-code'])
       expect(serverInstructions(resolveClientProfile(client))).not.toContain(
         'Images ChatGPT generates',
@@ -461,6 +461,25 @@ describe('selectHostedHttpTools', () => {
     expect(upload).toContain('assets_create-upload-url');
     expect(generation).toContain('download outputMediaUrl with a shell command');
     expect(voices).toBe(tool('voices_list').description);
-    expect(descriptions('chatgpt')).toEqual(tools.map((t) => t.description));
+    const [chatgptUpload, ...chatgptRest] = descriptions('chatgpt');
+    expect(chatgptUpload).not.toContain('no primary turn environment');
+    expect(chatgptRest).toEqual(tools.slice(1).map((t) => t.description));
+  });
+
+  // ChatGPT agents trimmed media in the code sandbox, which can neither reach Sync storage
+  // nor hand its files to assets_upload, then gave up (agent reports, 11-26 to 11-29).
+  it('tells ChatGPT alone to pass attached files and not prepare media in the sandbox', () => {
+    const tools = [tool('assets_upload'), tool('assets_create-upload-url')];
+    const descriptions = (client: string) =>
+      selectHostedHttpTools(tools, resolveClientProfile(client)).map((t) => t.description);
+
+    const [upload, uploadUrl] = descriptions('chatgpt');
+    expect(upload).toContain('Pass the file the user attached to the chat.');
+    expect(upload).toContain('do not prepare media there');
+    expect(upload).toContain('audio-trims_create');
+    expect(uploadUrl).toContain('the code sandbox cannot reach uploadUrl');
+    for (const client of ['openai-mcp (Codex)', 'claude-code'])
+      for (const description of descriptions(client))
+        expect(description).not.toContain('code sandbox');
   });
 });

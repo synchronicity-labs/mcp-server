@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolveClientProfile } from '../client-profile.js';
 import type { HttpClient } from '../http-client.js';
 import { createAppTools } from './app-tools.js';
+import { DIALOGUE_TEXT } from './dialogue-text.js';
+import { HUMAN_FACE_CHECK } from './lipsync-shots.js';
 
 // lipsync_create shots: the timeline's camelCase shots in, the API's options.shots out.
 function setup() {
@@ -82,5 +84,25 @@ describe('lipsync_create shots', () => {
     const { create, request } = setup();
     await create({ videoAssetId: 'video-1' });
     expect(request.mock.calls[0]?.[2]).not.toHaveProperty('body.options');
+  });
+});
+
+// Agent reports, 11-27 to 12-01: animal and cartoon faces the detector cannot use, a still
+// photo saved as a video that did not move, and a sung chorus Edit Dialogue retimed.
+describe('lipsync expectations set before a paid try', () => {
+  it('tells every lipsync_create profile about non-human faces and still photos', () => {
+    for (const client of ['openai-mcp', 'claude-code']) {
+      const description = createAppTools({ request: vi.fn() }, undefined, () =>
+        resolveClientProfile(client),
+      ).find((candidate) => candidate.name === 'lipsync_create')?.description;
+      expect(description, client).toContain(HUMAN_FACE_CHECK);
+      expect(description, client).toContain('a still photo saved as a video');
+    }
+  });
+
+  it('warns before Edit Dialogue synthesizes sung audio', () => {
+    expect(DIALOGUE_TEXT['dialogue-previews_create'].description).toContain(
+      'warn the user before synthesizing sung audio',
+    );
   });
 });

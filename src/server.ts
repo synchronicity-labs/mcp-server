@@ -226,7 +226,7 @@ const INSTRUCTION_PARTS: InstructionPart[] = [
     chatgptOnly: true,
   },
   {
-    text: "Images ChatGPT generates in this conversation do not reach Sync tools: assets_upload takes only a file the user attached, and Sync does not generate images. When the user wants to use a generated image (for example as the face for lipsync_create), ask them to download it and attach it to the chat, then upload it with assets_upload. Do not pass a sandbox path or a generated image's link instead. ",
+    text: "Images ChatGPT generates in this conversation, and files made in its code sandbox, do not reach Sync tools: assets_upload takes only a file the user attached, and Sync does not generate images. Do not trim or convert media in the sandbox first. When the user wants to use a generated image (for example as the face for lipsync_create), ask them to download it and attach it to the chat, then upload it with assets_upload. Do not pass a sandbox path or a generated image's link instead. ",
     chatgptOnly: true,
   },
   {
@@ -1054,14 +1054,28 @@ const CODEX_NOTES: Record<string, string> = {
     '\nIn Codex, to save the finished video to disk, download outputMediaUrl with a shell command; if the sandbox blocks the network, give the person the link instead.',
 };
 
-function presentForCodex(tool: McpToolDefinition, profile: ClientProfile): McpToolDefinition {
-  const note = profile.name === 'codex' ? CODEX_NOTES[tool.name] : undefined;
+// ChatGPT agents trimmed or converted media in their code sandbox, then could not upload it:
+// the sandbox has no network and its files have no file object (agent reports, 11-26 to 11-29).
+const CHATGPT_NOTES: Record<string, string> = {
+  assets_upload:
+    ' Pass the file the user attached to the chat. A file made or changed in your code sandbox (trimmed, cut or converted) has no file object, and the sandbox cannot reach Sync storage, so it cannot be uploaded: do not prepare media there. To use part of a file, pass the original and use audio-trims_create for the opening of an audio, or options.sync_mode cut_off on lipsync_create to stop the video where the audio ends. If neither fits, tell the user before anything else to trim it themselves and attach the result, or upload it in sync. Studio at sync.so.',
+  'assets_create-upload-url':
+    ' In ChatGPT, do not use this: the code sandbox cannot reach uploadUrl. Pass a file the user attached to assets_upload instead.',
+};
+
+const PROFILE_NOTES: Partial<Record<ClientProfile['name'], Record<string, string>>> = {
+  chatgpt: CHATGPT_NOTES,
+  codex: CODEX_NOTES,
+};
+
+function presentProfileNote(tool: McpToolDefinition, profile: ClientProfile): McpToolDefinition {
+  const note = PROFILE_NOTES[profile.name]?.[tool.name];
   return note ? { ...tool, description: `${tool.description ?? ''}${note}` } : tool;
 }
 
 /** Profile-specific descriptors and presentation. Authentication remains request-scoped. */
 function presentTool(listed: McpToolDefinition, profile: ClientProfile): McpToolDefinition {
-  const tool = presentForCodex(presentPriceCheck(listed, profile), profile);
+  const tool = presentProfileNote(presentPriceCheck(listed, profile), profile);
   if (profile.supportsUploads)
     return WIDGET_CALLABLE_HOSTED_TOOLS.has(tool.name) ? exposeToolToWidget(tool) : tool;
   const inputSchema = { ...tool.inputSchema };

@@ -3,6 +3,7 @@ import type { HttpClient } from '../http-client.js';
 import type { ParsedOperation } from '../openapi/types.js';
 import { runWithToolAnalytics } from '../tool-analytics-context.js';
 import { adaptGeneratedTool, STALLED_NEXT_STEP, stalledSince } from './generated-adapters.js';
+import { NON_HUMAN_FACE_NOTE, RETRY_KEY_NOTE } from './generation-retry.js';
 import { generateTools } from './generator.js';
 import { WAIT_BUDGET_MS } from './job-wait.js';
 
@@ -191,6 +192,33 @@ describe('generations_get wait', () => {
       status: 'PROCESSING',
       stalled: { since: '2026-11-17T10:00:00.000Z', nextStep: STALLED_NEXT_STEP },
     });
+  });
+
+  // An agent resent a changed request with the same key and got the old REJECTED one back,
+  // and others retried animal and cartoon faces the detector cannot use (11-27 to 11-29).
+  it.each([
+    ['REJECTED', 'generation_input_face_selection_invalid', true],
+    ['NO_OP', 'generation_lipsync_skipped_no_active_speaker', true],
+    ['REJECTED', 'generation_moderation_rejected', false],
+  ])('says what a retry of a %s %s generation needs', async (status, errorCode, face) => {
+    const request = vi.fn<HttpClient['request']>(async () => ({
+      id: 'generation',
+      status,
+      errorCode,
+    }));
+    const result = (await generationsGet(request).handler({ id: 'generation' })) as {
+      retryNote?: string;
+    };
+    expect(result.retryNote).toContain(RETRY_KEY_NOTE);
+    expect(result.retryNote?.includes(NON_HUMAN_FACE_NOTE)).toBe(face);
+  });
+
+  it('adds no retry note to a generation that finished or still runs', async () => {
+    for (const status of ['COMPLETED', 'FAILED', 'PROCESSING']) {
+      const request = vi.fn<HttpClient['request']>(async () => ({ id: 'generation', status }));
+      const result = await generationsGet(request).handler({ id: 'generation', wait: false });
+      expect(result).not.toHaveProperty('retryNote');
+    }
   });
 
   it('does not flag a generation before supportAt or once it is final', () => {
