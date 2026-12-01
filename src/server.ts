@@ -1058,7 +1058,7 @@ const CODEX_NOTES: Record<string, string> = {
 // the sandbox has no network and its files have no file object (agent reports, 11-26 to 11-29).
 const CHATGPT_NOTES: Record<string, string> = {
   assets_upload:
-    ' Pass the file the user attached to the chat. A file made or changed in your code sandbox (trimmed, cut or converted) has no file object, and the sandbox cannot reach Sync storage, so it cannot be uploaded: do not prepare media there. To use part of a file, pass the original and use audio-trims_create for the opening of an audio, or options.sync_mode cut_off on lipsync_create to stop the video where the audio ends. If neither fits, tell the user before anything else to trim it themselves and attach the result, or upload it in sync. Studio at sync.so.',
+    ' Pass the file the user attached to the chat. A file made or changed in your code sandbox (trimmed, cut or converted) has no file object, and the sandbox cannot reach Sync storage, so it cannot be uploaded: do not prepare media there. To use part of a file, pass the original and, when audio-trims_create is listed, use it for the opening of an audio, or use options.sync_mode cut_off on lipsync_create to stop the video where the audio ends. If neither fits, tell the user before anything else to trim it themselves and attach the result, or upload it in sync. Studio at sync.so.',
   'assets_create-upload-url':
     ' In ChatGPT, do not use this: the code sandbox cannot reach uploadUrl. Pass a file the user attached to assets_upload instead.',
 };

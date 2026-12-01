@@ -125,9 +125,15 @@ export function applyEdits(text: string, edits: readonly Edit[]): string {
   return edits.reduce((result, [from, to]) => result.replace(from, to), text);
 }
 
+/** Sentences shared by several tool descriptions, such as HUMAN_FACE_CHECK in lipsync and dubbing. */
+export const SHARED_TOOL_DESCRIPTION_EDITS: readonly Edit[] = [
+  [', so say so and ask before a paid try.', '.'],
+];
+
 export function withoutSpendConfirmation(tool: McpToolDefinition): McpToolDefinition {
-  const edits = TOOL_DESCRIPTION_EDITS[tool.name];
-  return edits ? { ...tool, description: applyEdits(tool.description, edits) } : tool;
+  const edits = [...SHARED_TOOL_DESCRIPTION_EDITS, ...(TOOL_DESCRIPTION_EDITS[tool.name] ?? [])];
+  const description = applyEdits(tool.description, edits);
+  return description === tool.description ? tool : { ...tool, description };
 }
 
 /** SYNC_MCP_SPEND_CONFIRMATION accepts off/false/0 (unattended) and on/true/1 (default). */
