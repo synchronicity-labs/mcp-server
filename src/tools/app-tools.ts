@@ -236,7 +236,7 @@ export function createAppTools(
           .string()
           .regex(/^[A-Za-z0-9._~-]{1,128}$/)
           .describe(
-            'Unique key for one generation action. Persist and reuse the same key, projectCreationKey (for new projects) or explicit projectId, model, and inputs when retrying after a lost response. Use durable asset IDs or stable URLs; upload files before starting the keyed action. A new intentional generation needs a new key. Passed as the Sync API Idempotency-Key header.',
+            'Unique key for one generation action. Persist and reuse the same key, projectCreationKey (for new projects) or explicit projectId, model, and inputs when retrying after a lost response. Use durable asset IDs or stable URLs; upload files before starting the keyed action. A new generation needs a new key, including a retry with any change after REJECTED or NO_OP: the same key returns the earlier generation, whatever its status. Passed as the Sync API Idempotency-Key header.',
           )
           .optional(),
         ...newProjectFields,

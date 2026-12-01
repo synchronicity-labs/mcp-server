@@ -1,5 +1,30 @@
 import { z } from 'zod';
 
+const NUMERIC = /^-?\d+(?:\.\d+)?$/;
+
+/**
+ * A pixel coordinate. ChatGPT and Codex keep a tool snapshot until the app is rescanned,
+ * and one still lists coordinates as strings, so "640" is read as 640. The listed schema
+ * stays { type: number }.
+ */
+const pixel = z.preprocess(
+  (value) => (typeof value === 'string' && NUMERIC.test(value.trim()) ? Number(value) : value),
+  z.number(),
+);
+
+/**
+ * zod names no field when both union branches refuse the value ("Invalid input" on
+ * active_speaker_detection), so name the object branch's first failing field.
+ */
+function speakerDetectionError(issue: z.core.$ZodRawIssue): string | undefined {
+  if (issue.code !== 'invalid_union') return undefined;
+  const inner = issue.errors.flat().find((each) => each.path.length > 0);
+  if (inner?.path[0] === 'coordinates')
+    return 'coordinates must be [x, y], two numbers such as [640, 360]';
+  if (inner) return `${inner.path.join('.')}: ${inner.message}`;
+  return 'expected true, false or an object such as { auto_detect: true } or { frame_number, coordinates: [x, y] }';
+}
+
 // Public model controls accepted by the generation API. Do not expose service-only options.
 export const modelOptionsSchema = z
   .object({
@@ -17,33 +42,42 @@ export const modelOptionsSchema = z
       .optional()
       .describe('How expressive the mouth movement is, from 0 to 1. Omit for the model default.'),
     active_speaker_detection: z
-      .union([
-        z.boolean(),
-        z
-          .object({
-            auto_detect: z.boolean().optional().describe('Find the person speaking automatically.'),
-            use_v2: z.boolean().optional().describe('Use the second-generation speaker detector.'),
-            v3: z.boolean().optional().describe('Use the third-generation speaker detector.'),
-            face_image: z
-              .string()
-              .optional()
-              .describe("URL of a reference image of the speaker's face."),
-            frame_number: z
-              .number()
-              .int()
-              .nonnegative()
-              .optional()
-              .describe('Zero-based video frame that coordinates refer to.'),
-            coordinates: z
-              .array(z.number())
-              .length(2)
-              .optional()
-              .describe(
-                "[x, y] pixel on the middle of the speaker's face (between the eyes and the mouth, not hair, a hat or the body) on frame_number, in the upright video frame. A point just off one face is moved onto it; the result's warnings say so.",
-              ),
-          })
-          .strict(),
-      ])
+      .union(
+        [
+          z.boolean(),
+          z
+            .object({
+              auto_detect: z
+                .boolean()
+                .optional()
+                .describe('Find the person speaking automatically.'),
+              use_v2: z
+                .boolean()
+                .optional()
+                .describe('Use the second-generation speaker detector.'),
+              v3: z.boolean().optional().describe('Use the third-generation speaker detector.'),
+              face_image: z
+                .string()
+                .optional()
+                .describe("URL of a reference image of the speaker's face."),
+              frame_number: z
+                .number()
+                .int()
+                .nonnegative()
+                .optional()
+                .describe('Zero-based video frame that coordinates refer to.'),
+              coordinates: z
+                .array(pixel)
+                .length(2)
+                .optional()
+                .describe(
+                  "[x, y] pixel on the middle of the speaker's face (between the eyes and the mouth, not hair, a hat or the body) on frame_number, in the upright video frame. A point just off one face is moved onto it; the result's warnings say so.",
+                ),
+            })
+            .strict(),
+        ],
+        { error: speakerDetectionError },
+      )
       .optional()
       .describe(
         'Which face to lipsync when several people are visible: true or { auto_detect: true } to find the speaker, or frame_number plus coordinates to pick one. Omit for a single face or an image.',

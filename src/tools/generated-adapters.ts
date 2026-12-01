@@ -3,6 +3,7 @@ import { combineSignals } from '../abort-signals.js';
 import type { ApiRequestError, HttpClient } from '../http-client.js';
 import type { ParsedOperation } from '../openapi/types.js';
 import { getToolAnalytics } from '../tool-analytics-context.js';
+import { retryNote } from './generation-retry.js';
 import type { McpToolDefinition, ToolRequestContext } from './generator.js';
 import { isImportInProgress, jobSettled, rawStatus } from './job-status.js';
 import { pollUntil, waitInput } from './job-wait.js';
@@ -143,7 +144,7 @@ function withGenerationWait(tool: JsonTool): JsonTool {
       if (!waits(args, context, waitsByDefault)) {
         // A single read leaves wait out: the API's default, and it refuses wait beside include.
         const { wait: _wait, ...once } = args;
-        return markStalled(await handler(once, context));
+        return annotateRead(await handler(once, context));
       }
       // The API refuses wait with include=progress (a bare 400). Waiting is what the
       // agent asked for, and the settled generation needs no progress, so drop include.
@@ -168,7 +169,7 @@ function withGenerationWait(tool: JsonTool): JsonTool {
           AbortSignal.timeout(PROGRESS_READ_MS),
         ]);
         try {
-          return markStalled(
+          return annotateRead(
             await handler({ ...once, include }, { ...context, signal: deadline.signal }),
           );
         } catch (error) {
@@ -177,7 +178,7 @@ function withGenerationWait(tool: JsonTool): JsonTool {
           deadline.dispose();
         }
       }
-      return markStalled(last);
+      return annotateRead(last);
     },
   };
 }
@@ -213,7 +214,10 @@ export function stalledSince(job: unknown): string | undefined {
 export const STALLED_NEXT_STEP =
   'Still running past supportAt, so it is delayed beyond its expected time and may be stuck. Stop waiting in this reply: tell the user it is delayed, give them the generation id to share with sync. support, and never create it again. It can still finish, so they can ask you to check it later.';
 
-function markStalled(job: unknown): unknown {
+/** A final REJECTED or NO_OP read gets retryNote; one running past supportAt, stalled. */
+function annotateRead(job: unknown): unknown {
+  const note = retryNote(job);
+  if (note) return { ...(job as Record<string, unknown>), retryNote: note };
   const since = stalledSince(job);
   if (since === undefined) return job;
   return { ...(job as Record<string, unknown>), stalled: { since, nextStep: STALLED_NEXT_STEP } };

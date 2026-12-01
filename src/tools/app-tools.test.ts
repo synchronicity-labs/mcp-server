@@ -5,6 +5,7 @@ import { resolveClientProfile } from '../client-profile.js';
 import { ApiRequestError, type HttpClient } from '../http-client.js';
 import { UploadRuntime } from '../upload-runtime.js';
 import { createAppTools } from './app-tools.js';
+import { modelOptionsSchema } from './model-options.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -145,6 +146,42 @@ describe('createAppTools — lipsync_create', () => {
       tool.handler({ videoAssetId: 'video-1', audioAssetId: 'audio-1', options }),
     ).rejects.toThrow();
     expect(request).not.toHaveBeenCalled();
+  });
+
+  // Codex's cached snapshot listed coordinates as strings (agent report, 12-01).
+  it('reads numeric-string coordinates as numbers', async () => {
+    const { tool, request } = setup();
+    await tool.handler({
+      videoAssetId: 'video-1',
+      audioAssetId: 'audio-1',
+      options: { active_speaker_detection: { frame_number: 3, coordinates: ['640', '360.5'] } },
+    });
+    expect(lastGenerateBody(request)).toMatchObject({
+      options: { active_speaker_detection: { frame_number: 3, coordinates: [640, 360.5] } },
+    });
+  });
+
+  it.each([
+    [['a', 'b'], 'coordinates must be [x, y], two numbers such as [640, 360]'],
+    [[{ x: 1 }, 2], 'coordinates must be [x, y], two numbers such as [640, 360]'],
+  ])('names the failing speaker field for coordinates %j', (coordinates, message) => {
+    const result = modelOptionsSchema.safeParse({
+      active_speaker_detection: { frame_number: 0, coordinates },
+    });
+    expect(result.error?.issues).toEqual([
+      expect.objectContaining({ path: ['active_speaker_detection'], message }),
+    ]);
+  });
+
+  it('names the failing speaker field instead of a bare Invalid input', () => {
+    const issues = (value: unknown) =>
+      modelOptionsSchema
+        .safeParse({ active_speaker_detection: value })
+        .error?.issues.map((issue) => issue.message);
+    expect(issues({ frame_number: 'x', coordinates: [1, 2] })).toEqual([
+      'frame_number: Invalid input: expected number, received string',
+    ]);
+    expect(issues('auto')?.[0]).toMatch(/^expected true, false or an object/);
   });
 
   function lastGenerateBody(request: ReturnType<typeof setup>['request']) {

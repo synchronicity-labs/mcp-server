@@ -8,10 +8,12 @@ import {
   DESCRIPTION_EDITS,
   INSTRUCTION_EDITS,
   parseSpendConfirmation,
+  SHARED_TOOL_DESCRIPTION_EDITS,
   TOOL_DESCRIPTION_EDITS,
   UNATTENDED_INSTRUCTIONS_PREFIX,
   withoutSpendConfirmation,
 } from './spend-confirmation.js';
+import { HUMAN_FACE_CHECK } from './tools/lipsync-shots.js';
 
 const here = import.meta.dirname;
 const sources = [here, join(here, 'tools')]
@@ -30,6 +32,19 @@ describe('unattended spend mode', () => {
     for (const [from] of DESCRIPTION_EDITS) expect(serverDescription()).toContain(from);
     for (const [tool, edits] of Object.entries(TOOL_DESCRIPTION_EDITS))
       for (const [from] of edits) expect(sources, `${tool}: ${from}`).toContain(from);
+    for (const [from] of SHARED_TOOL_DESCRIPTION_EDITS) expect(sources).toContain(from);
+  });
+
+  it('drops the ask-first face check from every tool that carries it', () => {
+    const tool = {
+      name: 'dubbing_create',
+      description: HUMAN_FACE_CHECK,
+      inputSchema: {},
+      handler: async () => ({}),
+    };
+    const unattended = withoutSpendConfirmation(tool).description;
+    expect(unattended).not.toMatch(/\bask\b/);
+    expect(unattended).toContain('usually fail face detection (REJECTED or NO_OP).');
   });
 
   it('keeps the default instructions and drops quoting and approval prose when off', () => {
