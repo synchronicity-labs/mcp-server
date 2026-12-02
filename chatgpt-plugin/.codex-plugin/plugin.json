@@ -58,7 +58,7 @@
     "supportURL": "https://support.sync.so"
   },
   "name": "app-6a398355fbc08191a232e7eeeacb73d5",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "extensions": {
