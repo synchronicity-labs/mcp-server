@@ -370,6 +370,9 @@ const INVITATION_TOOLS = [
   'invitations_resend',
   'invitations_delete',
 ];
+// They email people outside the chat. OpenAI's app review held both with a blocking
+// finding, so the ChatGPT app lists only invitations_list and invitations_delete.
+const INVITATION_SEND_TOOLS = ['invitations_create', 'invitations_resend'];
 const APPROVAL_TOOLS = ['billing-approval-links_create'];
 const TOOL_SECURITY_SCHEMES = [{ type: 'oauth2', scopes: [] }] as const;
 const APP_UI_TOOLS = new Set([
@@ -996,7 +999,11 @@ function isToolVisible(tool: McpToolDefinition, profile: ClientProfile): boolean
   // Kept out of the reviewed ChatGPT app listing; its embedded Studio has no timeline.
   if (tool.name === 'lipsync_create-timeline') return profile.name !== 'chatgpt';
   // Not in the reviewed ChatGPT app listing yet.
-  if ([...BATCH_TOOLS, ...JOB_SET_TOOLS, ...APPROVAL_TOOLS].includes(tool.name))
+  if (
+    [...BATCH_TOOLS, ...JOB_SET_TOOLS, ...APPROVAL_TOOLS, ...INVITATION_SEND_TOOLS].includes(
+      tool.name,
+    )
+  )
     return profile.name !== 'chatgpt';
   if (tool.name === PAYMENT_LINK_TOOL) return paysInClient(profile);
   // A price list reads as promoting plans, which the reviewed OpenAI listing (the ChatGPT
