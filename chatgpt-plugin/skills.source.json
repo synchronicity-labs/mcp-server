@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/synchronicity-labs/skills",
-  "commit": "8a538c36923004b7652cf311b51cd70b61845094",
+  "commit": "fe49d47d02b2c0c301a3ab0d7f2c640f9b10cd9c",
   "skills": [
     { "name": "setup", "policy": { "allow_implicit_invocation": false } },
     { "name": "lipsync" },
