@@ -29,8 +29,19 @@ naming the addresses that were not emailed. The API deletes those invitations an
 the ones it sent, so the agent invites only the failed addresses again.
 
 The tool descriptions tell the agent to confirm addresses, roles and the organization
-before an invite or a resend, and to warn about the paid seat when the team is full. The tools are listed on the hosted server to every client, ChatGPT and
-Codex included, and locally in the `admin` toolset. After the deploy, rescan the
-publisher so ChatGPT picks them up (see [the plugin notes](chatgpt-plugin.md#after-a-deploy-that-changes-tools));
-until OpenAI reviews them they may show as not live there.
+before an invite or a resend, and to warn about the paid seat when the team is full.
+All four tools are listed on the hosted server to every client except the ChatGPT app,
+and locally in the `admin` toolset. Codex gets all four.
+
+The ChatGPT app lists only `invitations_list` and `invitations_delete`. The December
+2026 publisher scan held `invitations_create` and `invitations_resend` with one blocking
+finding each. Their annotations were already `readOnlyHint: false`,
+`destructiveHint: true` and `openWorldHint: true`, so a rewording was unlikely to clear
+it. What those two have and the others lack is email sent to people outside the chat,
+plus the paid-seat warning. Inviting teammates is account administration, not part of
+making videos in ChatGPT, so the app leaves those two out rather than wait on review. They
+stay callable by name, like the other tools the app does not list. To bring them back,
+read the finding in the publisher (**Copy findings**), fix that cause, remove them from
+`INVITATION_SEND_TOOLS` in `src/server.ts`, then rescan
+(see [the plugin notes](chatgpt-plugin.md#after-a-deploy-that-changes-tools)).
 Argument telemetry records the shape of `invitations`, never the addresses.

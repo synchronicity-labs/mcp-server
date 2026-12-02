@@ -203,7 +203,21 @@ const invitationTools = async (client: Client) =>
     .sort((a, b) => a.name.localeCompare(b.name));
 
 describe('team invitation tools', () => {
-  it.each(['claude-ai', 'claude-code', 'cursor', 'openai-mcp', 'openai-mcp (Codex)'])(
+  it.each(['chatgpt', 'openai-mcp'])(
+    'lists only list and delete to the ChatGPT app (%s), and still runs a direct call',
+    async (name) => {
+      const { client, call, requests } = await hosted(name);
+      const tools = await invitationTools(client);
+      expect(tools.map((tool) => tool.name)).toEqual(['invitations_delete', 'invitations_list']);
+      const created = await call('invitations_create', {
+        invitations: [{ email: 'new.person@example.com', role: 'member' }],
+      });
+      expect(created.isError).not.toBe(true);
+      expect(requests.map((request) => request.url)).toEqual(['/v2/invitations']);
+    },
+  );
+
+  it.each(['claude-ai', 'claude-code', 'cursor', 'openai-mcp (Codex)'])(
     'lists them on the hosted server to %s',
     async (name) => {
       const { client } = await hosted(name);
