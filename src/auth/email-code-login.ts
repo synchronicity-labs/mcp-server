@@ -179,6 +179,8 @@ export async function startEmailLogin(params: {
   email: string;
   agentName?: string;
   registrationUrl?: string;
+  /** Where the person found the setup prompt; the API records it on a new account. */
+  ref?: string;
 }): Promise<{ email: string; expiresInMinutes: number }> {
   const { baseUrl, email } = params;
   const clientName = params.agentName?.trim() || DEFAULT_AGENT_NAME;
@@ -194,6 +196,7 @@ export async function startEmailLogin(params: {
       email,
       code_challenge: createHash('sha256').update(codeVerifier).digest('base64url'),
       code_challenge_method: 'S256',
+      ...(params.ref && { ref: params.ref }),
     });
     if (!('ok' in result)) {
       if (reuse && (result.code === 'invalid_client' || result.code === 'unauthorized_client')) {

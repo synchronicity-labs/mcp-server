@@ -193,6 +193,27 @@ describe('sync-mcp setup and login', () => {
     expect(installs).toEqual([]);
   });
 
+  it('carries the setup prompt ref from the first step into the emailed-code request', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const reply = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === '/v2/oauth/email-code') {
+        bodies.push(JSON.parse(init?.body as string));
+      }
+      return reply(url);
+    });
+
+    expect(await run('setup', ['--ref', 'studio-signup'])).toBe(1);
+    expect(refused).toContain(
+      SERVER.replace(' --base-url', ' setup --email <address> --ref studio-signup --base-url'),
+    );
+
+    await run('setup', ['--email', 'person@example.com', '--ref', 'studio-signup']);
+    await run('setup', ['--email', 'person@example.com', '--ref', 'Not A Ref!']);
+
+    expect(bodies.map((body) => body.ref)).toEqual(['studio-signup', undefined]);
+  });
+
   it('prints the usage and fails when neither step is asked for', async () => {
     expect(await run('setup', [])).toBe(1);
     expect(refused).toContain('sync-mcp setup --email <address>');
