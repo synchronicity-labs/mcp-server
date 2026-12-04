@@ -75,7 +75,7 @@ export const HUMAN_FACE_CHECK =
 export const HARD_SHOT_CHECK =
   `${HUMAN_FACE_CHECK} ` +
   'Hard shots can finish COMPLETED with lips that barely move: a face turned toward profile, a small face the model has to enlarge, several faces or a crowd, a microphone or hand over the mouth, a face hidden for part of the shot, singing over music, or a still photo saved as a video. ' +
-  'Before paying for a video like that, when the faces tools are available run faces_detect, then faces_get-people or faces_get-timeline, and pick the face yourself with options.active_speaker_detection { frame_number, coordinates: [x, y] } (on lipsync_create-timeline, a clip speaker). ' +
-  'A still image has no face choice: the faces tools read videos only and an image ignores active_speaker_detection, so for a small face or a group photo suggest a tighter crop of the one face instead. ' +
+  'Before paying for a video like that, when the faces tools are available run faces_detect, then faces_get-people or faces_get-timeline when listed, else faces_get, and pick the face yourself with options.active_speaker_detection { frame_number, coordinates: [x, y] } (on lipsync_create-timeline, a clip speaker). ' +
+  'On a still image with several faces, pick the one to animate with options.active_speaker_detection { frame_number: 0, coordinates: [x, y] } at the middle of that face, read from the image itself (the faces tools read videos only); the other faces stay still. Cartoon or anime faces the detector misses may still move, so for those, or for a very small face, suggest a tighter crop of the one face. ' +
   'For a song, drive the lipsync with the vocals stem from stems_separate when available; the output then plays only that stem, so say so. For a still photo saved as a video, ask for the photo and pass it as the image instead. ' +
   'Tell the person, before spending, that the shot is hard and why, what you will do about it, and that the lips may still barely move.';

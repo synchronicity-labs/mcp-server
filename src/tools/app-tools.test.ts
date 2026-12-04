@@ -410,6 +410,21 @@ describe('createAppTools — lipsync_create', () => {
     expect(lastGenerateBody(request)).not.toHaveProperty('options.active_speaker_detection');
   });
 
+  it('sends the face picked on a still image, so only that face moves', async () => {
+    const { tool, request } = setup();
+    const pick = { auto_detect: false, frame_number: 0, coordinates: [380, 240] };
+    await tool.handler({
+      imageAssetId: 'image-1',
+      script: 'Hi there.',
+      voiceId: 'voice-1',
+      options: { active_speaker_detection: pick },
+    });
+    expect(lastGenerateBody(request)).toMatchObject({
+      model: 'sync-3',
+      options: { active_speaker_detection: pick },
+    });
+  });
+
   it.each([false, true])(
     'preserves the primary upload outcome when cleanup fails (upload fails: %s)',
     async (uploadFails) => {

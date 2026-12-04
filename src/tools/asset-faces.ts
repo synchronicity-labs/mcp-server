@@ -6,9 +6,10 @@ import { pollUntil, waitInput } from './job-wait.js';
 
 /**
  * Face analysis of a video asset: the faces in each frame, and the shot, face-track and
- * speaker timeline a lipsync plan is made from. Like scenes and stems, the routes are
- * internal and behind a server flag, so they are written by hand and listed only to
- * accounts with the feature (account-features.ts). Agents select a face by a point: boxes
+ * speaker timeline a lipsync plan is made from. The per-frame routes are public; the
+ * timeline is internal and behind a server flag. All are written by hand and listed only
+ * to accounts whose GET /v2/account names their feature (account-features.ts), which the
+ * API does for face_validation on every account. Agents select a face by a point: boxes
  * passed to a generation lower its quality.
  */
 
