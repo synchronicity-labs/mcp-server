@@ -71,7 +71,7 @@ export const modelOptionsSchema = z
                 .length(2)
                 .optional()
                 .describe(
-                  "[x, y] pixel on the middle of the speaker's face (between the eyes and the mouth, not hair, a hat or the body) on frame_number, in the upright video frame. A point just off one face is moved onto it; the result's warnings say so.",
+                  "[x, y] pixel on the middle of the speaker's face (between the eyes and the mouth, not hair, a hat or the body) on frame_number, in the upright video frame or the image. On a video, a point just off one face is moved onto it; the result's warnings say so.",
                 ),
             })
             .strict(),
@@ -80,7 +80,7 @@ export const modelOptionsSchema = z
       )
       .optional()
       .describe(
-        'Which face to lipsync when several people are visible: true or { auto_detect: true } to find the speaker, or frame_number plus coordinates to pick one. Omit for a single face or an image.',
+        'Which face to lipsync when several people are visible: true or { auto_detect: true } to find the speaker, or frame_number plus coordinates to pick one. On a still image with several faces, send frame_number 0 and coordinates on the face to animate; only that face moves. Omit for a single face.',
       ),
     occlusion_detection_enabled: z
       .boolean()
@@ -105,8 +105,9 @@ export const REASONING_MODELS = new Set(['lipsync-2-pro', 'sync-2-pro']);
 
 /**
  * The API takes speaker detection as an object; agents may send a boolean. Agents also
- * turn on reasoning for models without it, and speaker detection for a still image, and
- * the API rejects both, so drop them rather than fail the whole request.
+ * turn on reasoning for models without it, so drop it rather than fail the whole
+ * request. A still image keeps only a picked point: that face talks and the others stay
+ * still. Automatic detection has nothing to detect on a still, so it is dropped.
  */
 export function parseModelOptions(
   value: unknown,
@@ -118,6 +119,7 @@ export function parseModelOptions(
     options.active_speaker_detection = { auto_detect: options.active_speaker_detection };
   }
   if (!REASONING_MODELS.has(request.model)) delete options.reasoning_enabled;
-  if (request.image) delete options.active_speaker_detection;
+  if (request.image && !options.active_speaker_detection?.coordinates)
+    delete options.active_speaker_detection;
   return options;
 }
