@@ -99,6 +99,7 @@ Commands:
                       server to your agent. Run it with --email, then again with --code
                       and the code from the email. --agent names your agent; Claude Code
                       and Codex are detected and get the server added for every project.
+                      --ref <where> records where the person found the setup prompt.
   login               The same sign-in, without adding the server to an agent.
   guide               Print the guide setup hands a coding agent: what to tell the person,
                       and how plans and paying work from the chat.

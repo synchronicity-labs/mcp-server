@@ -28,9 +28,18 @@ const USAGE = `Usage:
   sync-mcp login --code <code>                        Sign in only
 
 Signs in without a browser. --agent names the agent in the emails sync. sends
-(for example "Claude Code"); it is detected in Claude Code and Codex. A code
+(for example "Claude Code"); it is detected in Claude Code and Codex. --ref
+says where the person found the setup prompt, such as studio-signup. A code
 connects the account's personal workspace.
 `;
+
+// Where the setup prompt came from; one the API would refuse is dropped, never fatal.
+const SETUP_REF = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+function setupRef(args: string[]): string | undefined {
+  const ref = option(args, '--ref');
+  return ref && SETUP_REF.test(ref) ? ref : undefined;
+}
 
 const NEW_SESSION = 'Start a new session so the sync. tools load.';
 
@@ -95,12 +104,14 @@ async function login(
 ): Promise<string> {
   const email = option(args, '--email');
   const code = option(args, '--code');
+  const ref = setupRef(args);
   if (email) {
     const started = await startEmailLogin({
       baseUrl,
       email,
       agentName: option(args, '--agent') ?? detectAgent(),
       registrationUrl: process.env.SYNC_MCP_REGISTRATION_URL,
+      ref,
     });
     return `Sent a sign-in code to ${started.email}. It expires in ${started.expiresInMinutes} minutes.
 Ask the person for the code in that email, then run:
@@ -119,6 +130,12 @@ Ask the person for the code in that email, then run:
     // The guide is the last thing the agent reads, so it is what the agent acts on.
     const guide = await agentGuide().catch(() => '');
     return `${signedIn}\n${installed(added, server)}\n${skillsInstalled(skills)}\n${guide ? `\n${guide}` : ''}`;
+  }
+  // The prompt runs `setup --ref <where>` first; the next step keeps the ref.
+  if (ref) {
+    throw new LoginError(
+      `Ask the person for their email, then run:\n  ${packageCommand(baseUrl, `${command} --email <address> --ref ${ref}`)}\n\n${USAGE}`,
+    );
   }
   throw new LoginError(USAGE);
 }
