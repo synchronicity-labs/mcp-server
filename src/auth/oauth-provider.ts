@@ -1,27 +1,78 @@
-import { ProxyOAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/providers/proxyProvider.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
-
+import type { AuthInfo, OAuthClientInformationFull } from '@modelcontextprotocol/server';
+import { ProxyOAuthServerProvider } from '@modelcontextprotocol/server-legacy/auth';
+import { restrictRegistration } from './client-registration.js';
 import { createTokenVerifier } from './verification-cache.js';
 
 const CONFIDENTIAL_CLIENT_AUTH_METHOD = 'client_secret_post';
+const PUBLIC_CLIENT_AUTH_METHOD = 'none';
 const NON_EXPIRING_CLIENT_SECRET = 0;
 
+// The ChatGPT and Claude apps register asking for `none` but connect with the
+// secret they are given, as they have since June 2026. They stay confidential;
+// any other client that asks for `none` (Gemini, Gemini CLI) is public and
+// signs in with PKCE alone.
+const CONFIDENTIAL_AGENT_HOSTS = new Set(['chatgpt.com', 'claude.ai', 'claude.com']);
+
+function hostOf(uri: string): string | null {
+  try {
+    return new URL(uri).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function isPublicClient(client: OAuthClientInformationFull): boolean {
+  return (
+    client.token_endpoint_auth_method === PUBLIC_CLIENT_AUTH_METHOD &&
+    !client.redirect_uris.some((uri) => CONFIDENTIAL_AGENT_HOSTS.has(hostOf(String(uri)) ?? ''))
+  );
+}
+
 function normalizeClientInfo(client: OAuthClientInformationFull): OAuthClientInformationFull {
+  // A client the API gave a secret is confidential, whatever it asked for.
+  const isPublic =
+    !client.client_secret && client.token_endpoint_auth_method === PUBLIC_CLIENT_AUTH_METHOD;
   return {
     ...client,
     response_types: client.response_types ?? ['code'],
-    token_endpoint_auth_method: CONFIDENTIAL_CLIENT_AUTH_METHOD,
+    token_endpoint_auth_method: isPublic
+      ? PUBLIC_CLIENT_AUTH_METHOD
+      : CONFIDENTIAL_CLIENT_AUTH_METHOD,
     ...(client.client_secret && client.client_secret_expires_at == null
       ? { client_secret_expires_at: NON_EXPIRING_CLIENT_SECRET }
       : {}),
   };
 }
 
-function asConfidentialClient(client: OAuthClientInformationFull): OAuthClientInformationFull {
+function forRegistration(client: OAuthClientInformationFull): OAuthClientInformationFull {
+  return isPublicClient(client)
+    ? client
+    : { ...client, token_endpoint_auth_method: CONFIDENTIAL_CLIENT_AUTH_METHOD };
+}
+
+export const CLIENT_CACHE_MAX_ENTRIES = 1_000;
+export const CLIENT_CACHE_TTL_MS = 10 * 60_000;
+
+/**
+ * Registered clients, least recently used first. Entries expire so a client the API
+ * changes or deletes is read again, and the cap bounds memory however many register.
+ */
+function createClientCache(now = Date.now) {
+  const entries = new Map<string, { client: OAuthClientInformationFull; until: number }>();
   return {
-    ...client,
-    token_endpoint_auth_method: CONFIDENTIAL_CLIENT_AUTH_METHOD,
+    get(clientId: string): OAuthClientInformationFull | undefined {
+      const entry = entries.get(clientId);
+      if (!entry) return undefined;
+      entries.delete(clientId);
+      if (entry.until <= now()) return undefined;
+      entries.set(clientId, entry);
+      return entry.client;
+    },
+    set(clientId: string, client: OAuthClientInformationFull): void {
+      entries.delete(clientId);
+      entries.set(clientId, { client, until: now() + CLIENT_CACHE_TTL_MS });
+      while (entries.size > CLIENT_CACHE_MAX_ENTRIES) entries.delete(entries.keys().next().value!);
+    },
   };
 }
 
@@ -34,12 +85,16 @@ function asConfidentialClient(client: OAuthClientInformationFull): OAuthClientIn
  * the API (RFC 7592) — otherwise every redeploy would invalidate every
  * already-connected client with `invalid_client`.
  */
-export function createOAuthProvider(apiBaseUrl: string): ProxyOAuthServerProvider & {
+export function createOAuthProvider(
+  apiBaseUrl: string,
+  authorizationUrl = `${apiBaseUrl}/v2/oauth/authorize`,
+  { audiences = [] }: { audiences?: readonly string[] } = {},
+): ProxyOAuthServerProvider & {
   verifyAccessToken(token: string, signal?: AbortSignal): Promise<AuthInfo>;
-  clearVerificationCache(): void;
+  clearVerificationCache(clientId?: string): void;
 } {
-  const verifier = createTokenVerifier(apiBaseUrl);
-  const clientCache = new Map<string, OAuthClientInformationFull>();
+  const verifier = createTokenVerifier(apiBaseUrl, audiences);
+  const clientCache = createClientCache();
   const registrationSecret = process.env.OAUTH_REGISTRATION_SECRET;
 
   const registrationUrl = `${apiBaseUrl}/v2/oauth/register`;
@@ -86,7 +141,7 @@ export function createOAuthProvider(apiBaseUrl: string): ProxyOAuthServerProvide
 
   const provider = new ProxyOAuthServerProvider({
     endpoints: {
-      authorizationUrl: `${apiBaseUrl}/v2/oauth/authorize`,
+      authorizationUrl,
       tokenUrl: `${apiBaseUrl}/v2/oauth/token`,
       revocationUrl: `${apiBaseUrl}/v2/oauth/revoke`,
       registrationUrl,
@@ -119,7 +174,7 @@ export function createOAuthProvider(apiBaseUrl: string): ProxyOAuthServerProvide
         ...(originalRegister && {
           registerClient: async (client: OAuthClientInformationFull) => {
             const registered = normalizeClientInfo(
-              await originalRegister(asConfidentialClient(client)),
+              await originalRegister(forRegistration(restrictRegistration(client))),
             );
             clientCache.set(registered.client_id, registered);
             return registered;

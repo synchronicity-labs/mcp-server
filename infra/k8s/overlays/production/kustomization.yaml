@@ -3,3 +3,4 @@ kind: Kustomization
 namespace: sync-mcp
 resources:
 - ../../base
+- target-group-binding.yaml

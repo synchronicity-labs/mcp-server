@@ -17,7 +17,7 @@ REPO = 'https://github.com/synchronicity-labs/mcp-server.git'
 IMAGE = '428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server'
 CLUSTERS = {'dev': 'sync-eks-dev-blue', 'production': 'sync-eks-prod',
             'production-usw1': 'sync-eks-prod-usw1'}
-CHECKS = ('chatgpt', 'refresh', 'uploads', 'isolation', 'scale', 'rollout', 'pod_loss',
+CHECKS = ('chatgpt', 'refresh', 'uploads', 'isolation', 'rollout', 'pod_loss',
           'no_paid_replay', 'resources', 'memory')
 
 
@@ -53,12 +53,11 @@ def delivery_fingerprint():
     return digest.hexdigest()
 
 
-def validate_acceptance(record, source, digest, mode):
+def validate_acceptance(record, source, digest):
     require(record['delivery_sha256'] == delivery_fingerprint(),
             'Delivery configuration changed since dev acceptance')
     require(record['source_sha'] == source and record['image_digest'] == digest,
             'Acceptance must cover the selected image and source')
-    require(record['routing'] == mode, 'Acceptance must cover the selected routing mode')
     require(all(record['checks'].get(k) == 'passed' for k in CHECKS),
             'All real-client acceptance checks must pass')
     start = datetime.fromisoformat(record['soak_started_at'].replace('Z', '+00:00'))
@@ -70,52 +69,44 @@ def validate_acceptance(record, source, digest, mode):
     https_url(record['evidence_url'])
 
 
-def application(env, source, digest, revision, host, readiness, mode='alb', acceptance=None, certificate=''):
+def application(env, source, digest, revision, readiness, host='', acceptance=None, target_group=''):
     require(env in CLUSTERS, 'Unknown environment')
     sha(source)
     sha(revision)
     require(bool(re.fullmatch('sha256:[0-9a-f]{64}', digest)), 'Use an immutable SHA256 digest')
-    suffix = 'dev' if env == 'dev' else 'prod'
-    require(bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.' + suffix +
-                             r'\.sync-internal\.com', host)), 'Only an approved staging hostname is allowed')
     https_url(readiness)
-    require(mode in ('alb', 'owner'), 'Routing must be alb or owner')
-    if env != 'dev':
+    if env == 'dev':
+        require(bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.dev\.sync-internal\.com', host)),
+                'Only a dev staging hostname is allowed')
+        require(not target_group, 'Dev creates its own ALB')
+        edge = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'Ingress',
+                'metadata': {'name': 'sync-mcp', 'annotations': {
+                    'external-dns.alpha.kubernetes.io/hostname': host}},
+                'spec': {'tls': [{'hosts': [host]}], 'rules': [{'host': host, 'http': {'paths': [
+                    {'path': '/', 'pathType': 'Prefix', 'backend': {
+                        'service': {'name': 'sync-mcp', 'port': {'number': 80}}}}]}}]}}
+    else:
+        require(not host, 'Production hostnames are managed outside the application')
         require(acceptance is not None, 'Production staging requires recorded dev acceptance')
-        validate_acceptance(acceptance, source, digest, mode)
+        validate_acceptance(acceptance, source, digest)
         region = 'us-west-1' if env == 'production-usw1' else 'us-east-1'
-        require(bool(re.fullmatch(rf'arn:aws:acm:{region}:428519446578:certificate/[a-zA-Z0-9-]+', certificate)),
-                'Production certificate must match the selected region and account')
+        require(bool(re.fullmatch(
+            rf'arn:aws:elasticloadbalancing:{region}:428519446578:targetgroup/[A-Za-z0-9-]+/[0-9a-f]{{16}}',
+            target_group)), 'Production target group must match the selected region and account')
+        edge = {'apiVersion': 'elbv2.k8s.aws/v1beta1', 'kind': 'TargetGroupBinding',
+                'metadata': {'name': 'sync-mcp'}, 'spec': {'targetGroupARN': target_group}}
     env_values = {
         'GIT_SHA': source,
-        'MCP_ISSUER_URL': 'https://mcp.sync.so' if env != 'dev' else f'https://{host}',
-        'SYNC_BASE_URL': 'https://api.sync.so' if env != 'dev' else 'https://dev-api.sync.so',
-        'MCP_REPLICA_SERVICE': 'mcp-server-peers.sync-mcp.svc.cluster.local' if mode == 'owner' else '',
-        'MCP_REPLICA_PORT': '3002',
+        'MCP_ISSUER_URL': f'https://{host}' if env == 'dev' else 'https://mcp.sync.so',
+        'SYNC_BASE_URL': 'https://dev-api.sync.so' if env == 'dev' else 'https://api.sync.so',
     }
     deployment = {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'sync-mcp'},
                   'spec': {'template': {'spec': {'containers': [{'name': 'mcp', 'env': [
-                      {'name': k, 'value': v} for k, v in env_values.items()
-                  ] + [{'name': 'MCP_REPLICA_IP', 'valueFrom': {'fieldRef': {'fieldPath': 'status.podIP'}}}]}]}}}}
-    annotations = {'external-dns.alpha.kubernetes.io/hostname': host}
-    if mode == 'owner':
-        annotations['alb.ingress.kubernetes.io/target-group-attributes'] = (
-            'deregistration_delay.timeout_seconds=60,stickiness.enabled=false')
-    if env != 'dev':
-        # Terraform owns production DNS and ACM; ExternalDNS must ignore this Ingress.
-        annotations['external-dns.alpha.kubernetes.io/hostname'] = None
-        annotations['external-dns.alpha.kubernetes.io/controller'] = 'terraform'
-        annotations['alb.ingress.kubernetes.io/certificate-arn'] = certificate
-        annotations['alb.ingress.kubernetes.io/conditions.sync-mcp'] = json.dumps([
-            {'field': 'host-header', 'hostHeaderConfig': {'values': ['mcp.sync.so']}}])
-    ingress = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'Ingress',
-               'metadata': {'name': 'sync-mcp', 'annotations': annotations},
-               'spec': {'tls': [{'hosts': [host]}], 'rules': [{'host': host, 'http': {'paths': [
-                   {'path': '/', 'pathType': 'Prefix', 'backend': {
-                       'service': {'name': 'sync-mcp', 'port': {'number': 80}}}}]}}]}}
+                      {'name': key, 'value': value} for key, value in env_values.items()]}]}}}}
     kustomize = {'images': [f'MCP_IMAGE={IMAGE}@{digest}'],
-                'patches': [{'patch': yaml.safe_dump(x, sort_keys=False)} for x in [deployment, ingress]]}
-    path = f'infra/k8s/overlays/{env}' + ('-owner' if mode == 'owner' else '')
+                'patches': [{'patch': yaml.safe_dump(resource, sort_keys=False)}
+                            for resource in [deployment, edge]]}
+    path = f'infra/k8s/overlays/{env}'
     return {'apiVersion': 'argoproj.io/v1alpha1', 'kind': 'Application',
             'metadata': {'name': f'sync-mcp-{env}', 'namespace': 'argocd',
                          'annotations': {'sync.so/readiness': readiness, 'sync.so/source-sha': source}},
@@ -170,6 +161,16 @@ def validate_image(source, digest):
     require(image['imageDetails'][0]['imageDigest'] == digest, 'Digest does not match the source tag')
 
 
+def validate_target_group(arn):
+    region = arn.split(':')[3]
+    response = json.loads(run('aws', 'elbv2', 'describe-target-groups', '--region', region,
+                              '--target-group-arns', arn))
+    groups = response['TargetGroups']
+    require(len(groups) == 1 and groups[0]['TargetGroupArn'] == arn and
+            groups[0]['TargetType'] == 'ip' and groups[0]['Protocol'] == 'HTTP' and
+            groups[0].get('HealthCheckPath') == '/health',
+            'Use the provisioned MCP IP target group with HTTP and /health')
+
 def deploy(app, output):
     name = app['metadata']['name']
     # A scoped Argo token must permit list/read/create/update/sync only for these MCP apps.
@@ -206,26 +207,25 @@ def main():
     parser.add_argument('--source', required=True)
     parser.add_argument('--digest', required=True)
     parser.add_argument('--revision', required=True)
-    parser.add_argument('--host', required=True)
+    parser.add_argument('--host', default='')
     parser.add_argument('--readiness', required=True)
-    parser.add_argument('--routing', choices=['alb', 'owner'], default='alb')
     parser.add_argument('--acceptance', type=Path)
-    parser.add_argument('--certificate', default='')
+    parser.add_argument('--target-group', default='')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     acceptance = json.loads(args.acceptance.read_text()) if args.acceptance else None
     app = application(args.environment, args.source, args.digest, args.revision, args.host,
-                      args.readiness, args.routing, acceptance, args.certificate)
+                      args.readiness, host=args.host, acceptance=acceptance, target_group=args.target_group)
     if args.action == 'deploy':
         require(os.environ.get('GITHUB_REF') == 'refs/heads/main', 'Deploy only from the main workflow')
         require(os.environ.get('GITHUB_REPOSITORY') == 'synchronicity-labs/mcp-server', 'Wrong repository')
         require(run('git', 'rev-parse', 'HEAD') == args.revision, 'Checkout must match manifest revision')
         for commit in [args.source, args.revision]:
             run('git', 'merge-base', '--is-ancestor', commit, 'origin/main')
-        if args.routing == 'owner':
-            run('git', 'cat-file', '-e', f'{args.source}:src/replica-routing.ts')
         validate_environment(args.environment)
         validate_image(args.source, args.digest)
+        if args.environment != 'dev':
+            validate_target_group(args.target_group)
     args.output.mkdir(parents=True, exist_ok=True)
     (ROOT / '.cache').mkdir(exist_ok=True)
     (args.output / 'application.yaml').write_text(yaml.safe_dump(app, sort_keys=False))

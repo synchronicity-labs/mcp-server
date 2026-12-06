@@ -1,4 +1,4 @@
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import type { AuthInfo } from '@modelcontextprotocol/server';
 
 export type SessionOwner = Readonly<{
   sub: string;
@@ -33,11 +33,12 @@ type SessionEntry<T extends ClosableTransport> = {
   inFlight: number;
 };
 
-type SessionRemovalReason = 'closed' | 'expired' | 'shutdown';
+type SessionRemovalReason = 'closed' | 'expired' | 'evicted' | 'shutdown' | 'initialization_failed';
 
 type SessionRegistryOptions = {
   idleTtlMs: number;
   maxSessions: number;
+  canAdmit?: () => boolean;
   now?: () => number;
   onCloseError?: (error: unknown) => void;
   onRemove?: (sessionId: string, reason: SessionRemovalReason) => void;
@@ -56,12 +57,17 @@ type SessionStats = {
   expired: number;
   closed: number;
   rejected: number;
+  rejectedCapacity: number;
+  rejectedMemory: number;
+  evicted: number;
+  limit: number;
 };
 
 export class SessionRegistry<T extends ClosableTransport> {
   readonly #entries = new Map<string, SessionEntry<T>>();
   readonly #idleTtlMs: number;
   readonly #maxSessions: number;
+  readonly #canAdmit: () => boolean;
   readonly #now: () => number;
   readonly #onCloseError: (error: unknown) => void;
   readonly #onRemove: (sessionId: string, reason: SessionRemovalReason) => void;
@@ -71,10 +77,14 @@ export class SessionRegistry<T extends ClosableTransport> {
   #expired = 0;
   #closed = 0;
   #rejected = 0;
+  #rejectedCapacity = 0;
+  #rejectedMemory = 0;
+  #evicted = 0;
 
   constructor(options: SessionRegistryOptions) {
     this.#idleTtlMs = options.idleTtlMs;
     this.#maxSessions = options.maxSessions;
+    this.#canAdmit = options.canAdmit ?? (() => true);
     this.#now = options.now ?? Date.now;
     this.#onCloseError = options.onCloseError ?? (() => undefined);
     this.#onRemove = options.onRemove ?? (() => undefined);
@@ -95,8 +105,29 @@ export class SessionRegistry<T extends ClosableTransport> {
       }
     | undefined {
     if (!this.#accepting) return undefined;
+    // Remove expired entries before admission, even between scheduled sweeps.
+    // remove() deletes synchronously; transport shutdown completes independently.
+    const now = this.#now();
+    for (const [id, entry] of this.#entries) {
+      if (entry.inFlight === 0 && now - entry.lastSeenAt > this.#idleTtlMs)
+        void this.remove(id, 'expired');
+    }
     if (this.#entries.size + this.#pending >= this.#maxSessions) {
-      this.#rejected += 1;
+      let oldest: [string, SessionEntry<T>] | undefined;
+      for (const candidate of this.#entries) {
+        const entry = candidate[1];
+        // Leave time for initialize/initialized/tool handshakes and brief pauses.
+        if (entry.inFlight > 0 || now - entry.lastSeenAt < 30_000) continue;
+        if (!oldest || entry.lastSeenAt < oldest[1].lastSeenAt) oldest = candidate;
+      }
+      if (oldest) void this.remove(oldest[0], 'evicted');
+    }
+    if (this.#entries.size + this.#pending >= this.#maxSessions) {
+      this.recordRejection('capacity');
+      return undefined;
+    }
+    if (!this.#canAdmit()) {
+      this.recordRejection('memory');
       return undefined;
     }
 
@@ -140,6 +171,10 @@ export class SessionRegistry<T extends ClosableTransport> {
       entry.owner.organizationId !== owner.organizationId
     )
       return undefined;
+    if (entry.inFlight === 0 && this.#now() - entry.lastSeenAt > this.#idleTtlMs) {
+      void this.remove(sessionId, 'expired');
+      return undefined;
+    }
     return this.#createLease(entry);
   }
 
@@ -170,6 +205,7 @@ export class SessionRegistry<T extends ClosableTransport> {
     this.#entries.delete(sessionId);
     if (reason === 'expired') this.#expired += 1;
     if (reason === 'closed') this.#closed += 1;
+    if (reason === 'evicted') this.#evicted += 1;
     try {
       this.#onRemove(sessionId, reason);
     } catch (error) {
@@ -210,6 +246,12 @@ export class SessionRegistry<T extends ClosableTransport> {
     );
   }
 
+  recordRejection(reason: 'capacity' | 'memory'): void {
+    this.#rejected += 1;
+    if (reason === 'capacity') this.#rejectedCapacity += 1;
+    else this.#rejectedMemory += 1;
+  }
+
   stats(): SessionStats {
     return {
       active: this.#entries.size,
@@ -219,6 +261,10 @@ export class SessionRegistry<T extends ClosableTransport> {
       expired: this.#expired,
       closed: this.#closed,
       rejected: this.#rejected,
+      rejectedCapacity: this.#rejectedCapacity,
+      rejectedMemory: this.#rejectedMemory,
+      evicted: this.#evicted,
+      limit: this.#maxSessions,
     };
   }
 }

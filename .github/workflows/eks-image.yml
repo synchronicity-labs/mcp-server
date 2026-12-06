@@ -73,6 +73,7 @@ jobs:
             publish=false
           else
             jq -e '.failures | length == 1 and .[0].failureCode == "ImageNotFound"' "$RUNNER_TEMP/existing.json"
+            printf '%s\n' "$SOURCE_SHA" > .revision
             docker build --label "org.opencontainers.image.revision=$SOURCE_SHA" -t "$IMAGE:sha-$SOURCE_SHA-$ARCH" .
             publish=true
           fi
@@ -80,6 +81,9 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges --entrypoint node \
             "$IMAGE:sha-$SOURCE_SHA-$ARCH" --input-type=module - /app/chatgpt-dist --require-image-config \
             < scripts/verify-chatgpt-package.mjs
+          test "$(docker run --rm --network none --read-only --user 1000:1000 --tmpfs /tmp \
+            --entrypoint node "$IMAGE:sha-$SOURCE_SHA-$ARCH" -e \
+            'require("node:fs").accessSync("scripts/run-with-doppler.mjs"); console.log(require("node:fs").readFileSync(".revision", "utf8").trim())')" = "$SOURCE_SHA"
           if [ "$publish" = true ]; then docker push "$IMAGE:sha-$SOURCE_SHA-$ARCH"; fi
   publish:
     needs: build

@@ -4,5 +4,3 @@ resources:
 - deployment.yaml
 - service.yaml
 - serviceaccount.yaml
-- pdb.yaml
-- ingress.yaml

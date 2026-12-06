@@ -1,9 +1,17 @@
-import type { z } from 'zod';
-import { generationOutputSchema } from './output-schemas.js';
+import { ASSET_PROJECT_OVERRIDES, type ToolOverride } from './asset-overrides.js';
+import { GENERATION_OVERRIDES } from './generation-overrides.js';
+import { INVITATION_OVERRIDES } from './invitation-overrides.js';
 
-type ToolOverride = {
-  description: string;
-  outputSchema?: Record<string, z.ZodType>;
+const TRANSCRIPTION_ID = 'Transcription id from transcriptions_create.';
+const SPEAKER_ANALYSIS_REVISION =
+  'The revision returned by transcriptions_get-speaker-analysis, so the call matches that analysis.';
+
+const SPEECH_PARAMS = {
+  script: 'Text to speak.',
+  voiceId: 'Voice id from voices_list.',
+  provider: 'Speech provider. Only elevenlabs is supported.',
+  stability: 'Voice consistency from 0 to 1; higher is steadier, lower is more expressive.',
+  similarityBoost: 'How closely to match the original voice, from 0 to 1.',
 };
 
 // Agent-friendly descriptions, keyed by generated tool name
@@ -12,108 +20,117 @@ type ToolOverride = {
 // agent what to do next, so the tool list reads like a runbook. Endpoints
 // without an entry fall back to the OpenAPI summary.
 const TOOL_OVERRIDES: Record<string, ToolOverride> = {
+  // --- Speakers to faces (timeline lipsync) ---
+  'transcriptions_get-speaker-analysis': {
+    title: 'Read which face belongs to each speaker',
+    description:
+      "Read which face in the video belongs to each transcript speaker of a COMPLETED video transcription, by transcription id. Read-only: video transcriptions of your own media are usually analysed automatically, and transcriptions_analyze-speakers starts or retries an analysis only when this returns unavailable with reason not_requested, analysis_failed or analysis_timeout.\nReturns status (processing, completed or unavailable), the revision that transcriptions_slice-speaker-face-track needs, and speakers: each matched (with an avatar, the evidence and a faceTrack whose url is a public JSON file with one box per frame of the source file where that face is visible) or uncertain (with a reason). Other unavailable reasons do not call for analyze-speakers: retry_limit means the attempts are used up, and reasons such as source_binding_unavailable (an audio-only source or one outside your organization's storage), source_too_long or too_many_speakers rule the source out.\nwait: true waits for the analysis, not the transcription; jobs_wait with kind speaker_analysis, when available, waits on the same analysis.\nNext step for lipsync_create-timeline: cut each matched speaker's track per clip with transcriptions_slice-speaker-face-track. Clips of an uncertain speaker use speaker detect instead, or lipsync: false where the timeline tool offers that field.",
+    params: {
+      id: TRANSCRIPTION_ID,
+      wait: 'Wait on the server while the analysis status is processing, for up to about 50 seconds, then return its latest state; if still processing, call again with wait: true instead of sleeping. Does not wait for an unfinished transcription, which returns 409.',
+    },
+  },
+  'transcriptions_analyze-speakers': {
+    title: 'Match speakers to faces',
+    description:
+      "Run, or retry, the speaker-to-face match for a COMPLETED video transcription and return the analysis in the same shape as transcriptions_get-speaker-analysis. Read transcriptions_get-speaker-analysis first: video transcriptions of your own media are usually analysed automatically. Call this only when that read says unavailable with reason not_requested, or with retry: true after a failed or timed-out attempt (analysis_failed, analysis_timeout). Not for audio-only transcriptions, windows longer than 2 minutes or more than 8 speakers: those return unavailable with a reason instead of running. A completed or still-running analysis is returned unchanged, even with retry; a new attempt overwrites the previous failed result, and a transcription gets at most 3 attempts including the automatic one (then retry_limit). Free; 3 calls a minute. The analysis runs inside the request and can take minutes; if this call times out the analysis keeps going, so read it with transcriptions_get-speaker-analysis and wait: true rather than calling again. A stale revision or unfinished transcript is a 409 error, and a sourceVideoUrl that is not the transcription's own video is a 422.",
+    params: {
+      id: TRANSCRIPTION_ID,
+      revision:
+        "The transcription's revision from transcriptions_get (a 64-character hex string, present once COMPLETED). A stale one fails with 409.",
+      sourceVideoUrl:
+        "The transcription's sourceVideoUrl from transcriptions_get, unchanged; any other video is refused with 422.",
+      retry:
+        'true to start a new attempt after a failed or timed-out one. Omit for a first analysis. Ignored while an analysis is completed or still running.',
+    },
+  },
+  'transcriptions_slice-speaker-face-track': {
+    title: "Cut a clip's face track",
+    description:
+      "Cut one matched speaker's face track to the frames of one lipsync_create-timeline clip and return {url}: a public JSON file of per-frame face boxes to pass as that clip's speaker.faceTrackUrl, so the clip lipsyncs exactly that person. Use it after transcriptions_get-speaker-analysis reports the speaker matched; not for uncertain speakers (a 422 error), whose clips use speaker detect or a point on the face instead.\nFrames are [startFrame, endFrame) counted from the first frame of the source file, not of the transcription window, and the track is resampled by time onto your fps.\nEach call writes a new file and returns a new url; it is free, 60 calls a minute. url is null, and no file is written, when the face is on none of those frames: use detect for that clip, or keep it unlipsynced with lipsync: false where lipsync_create-timeline offers that field. A changed transcript revision is a 409 error: read the analysis again.",
+    params: {
+      id: TRANSCRIPTION_ID,
+      revision: SPEAKER_ANALYSIS_REVISION,
+      speakerId: 'A matched speaker id from transcriptions_get-speaker-analysis.',
+      startFrame:
+        "First frame of the clip, inclusive, counted from the first frame of the source file: the timeline clip's startFrame.",
+      endFrame: 'Frame after the clip ends (exclusive): the timeline clip endFrame + 1.',
+      fps: 'Frame rate of the video the timeline lipsyncs, as assets_get-playback-metadata reports it; the face track is resampled by time onto this grid.',
+      skip: 'Optional range { startFrame, endFrame } (end exclusive) strictly inside the clip that a cut removed from its footage. Those frames are left out of the file, so it keeps one box per remaining frame. Usually omitted.',
+    },
+  },
+  transcriptions_create: {
+    title: 'Transcribe a video',
+    description:
+      'Start a word-level transcription of a video or audio source and return its job id and status. Use it for general transcription, speaker analysis or timeline lipsync; for Edit Dialogue use dialogue-transcriptions_create when available. Read the result with transcriptions_get, or jobs_wait with kind transcription when available.',
+  },
+  transcriptions_get: {
+    title: 'Read a transcription',
+    description:
+      'Read one transcription job by id. Returns:\n- status: PENDING, PROCESSING, COMPLETED or FAILED.\n- Once COMPLETED, transcript.segments, each with an id and words. A word has text, startMs and endMs in milliseconds from the start of the source (not of the transcribed window), and a speakerId that is null or absent when unknown.\n- speakerCount, a top-level field beside transcript.\n- revision (once there is a transcript) and sourceVideoUrl (null for an audio source), which transcriptions_analyze-speakers takes.\n- On FAILED, error.code. NO_AUDIO, NO_AUDIO_TRACK and SOURCE_TOO_LONG will not succeed on retry.\n- While running, estimate.estimatedFinishAt may give an expected finish. estimate is null or absent when there is too little history.\nUse it after transcriptions_create. id is the UUID that call returned: a malformed id is a 400 error, and a well-formed id not in the current organization is a 404. With wait: true the server keeps reading for up to about 50 seconds and returns once the job is COMPLETED or FAILED. If it is still running, call again with wait: true; never start another transcription to check progress.\nNot for Edit Dialogue transcriptions (dialogue-transcriptions_get, when available) or face matches (transcriptions_get-speaker-analysis). jobs_get and jobs_wait with kind transcription, when available, read the same job with the cross-kind statuses.',
+    params: { id: TRANSCRIPTION_ID },
+  },
   // --- Discovery ---
-  models_get: {
+  models_list: {
+    title: 'List Sync models',
     description:
-      'List the current lipsync models and their capabilities from Sync. Use a returned model name as the model in create-lipsync; do not invent model names.',
+      'List the sync. models this account can see, newest first, in one unpaged array; each has name, type, version, description and feature tags. Use it to choose or check the model name that dubbing_create, dialogue-videos_create, dialogue-videos_estimate and generations_estimate-cost require, or to override the sync-3 default of lipsync_create and lipsync_create-timeline; it is not needed when the user has not asked for a model on those two. Pass a returned name exactly as listed and never invent one. Deprecated models are left out and feature-flagged ones appear only where enabled, but a listed model can still be refused at creation, such as react-1 for an organization without a paid plan. Some models serve other workflows, such as appearance editing; for lipsync pick a lipsync model. Not for voices; use voices_list.',
   },
-  'voices_get-voices': {
+  voices_list: {
+    title: 'List voices',
     description:
-      'List available voices — premade ElevenLabs voices plus voices your org has cloned. For "make this image/video say X", use a returned voice `id` as `voiceId` in create-lipsync with `script` directly.',
-  },
-
-  // --- Assets (upload + manage reusable media) ---
-  'assets_create-upload-url': {
-    description:
-      'Upload step 1: get a presigned URL for a local file. PUT the raw bytes to the returned `uploadUrl` (same Content-Type), then register it with assets_create using the returned `url`. Use this when your media is not already at a public URL. Max 5GB.',
-  },
-  assets_create: {
-    description:
-      'Register a media URL as a reusable asset (e.g. the `url` from assets_create-upload-url, or any public URL). Returns an asset `id` to use as `input[].assetId` in a generation, or as a voice-clone sample.',
-  },
-  'assets_get-all': {
-    description:
-      'List assets (video/audio/image) in your organization. Use to find an existing assetId.',
-  },
-  assets_get: {
-    description: 'Get one asset by id (details + URL).',
-  },
-  assets_update: {
-    description: "Update an asset's name or visibility by id.",
-  },
-  assets_delete: {
-    description: 'Delete an asset by id.',
+      'List the text-to-speech voices this organization can use: premade ElevenLabs voices plus voices it has cloned, each with id, name, provider, previewUrl and restriction. Use it when speech comes from a script: for "make this image/video say X", pass a returned id (not the provider voiceId) as voiceId to lipsync_create with script, or to speech-previews_create. Check it for an existing clone before cloning a voice again. A voice whose restriction is set cannot synthesize speech; choose another. Not for lipsync models; use models_list. Read-only.',
+    params: {
+      provider:
+        'Return only voices from this provider. Only elevenlabs is accepted; omit to list every voice.',
+    },
   },
 
   // --- Voices (clone + manage) ---
-  'voices_clone-voice': {
+  voices_clone: {
+    title: 'Clone a voice',
     description:
-      'Clone a custom voice from an audio or video sample — pass a Sync-hosted `url` or an `assetId` (upload local files via assets_create-upload-url first), plus `provider` (elevenlabs) and a `name`. Returns a voice `id` for tts_create.',
+      'Use this when the user explicitly wants to save a reusable clone of their own voice or a voice they have permission to clone. Confirm the sample and name first; plan limits and provider requirements apply, so do not claim this is free. Pass exactly one of a Sync-hosted `url`, accessible `assetId`, or `sampleUrls` (up to 10 Sync-hosted samples), plus `provider` (elevenlabs) and `name`. Upload/register local samples first. Video samples have audio extracted by the API. Returns a Sync `id`: use that id as `voiceId` in lipsync_create with script, not the provider-specific `voiceId` field. Do not use for Edit Dialogue previews, selecting an existing voice, or designing a voice from a text description. This creates a persistent voice and is not idempotent. On timeout or uncertain failure, list voices and reconcile; never automatically retry. Surface API plan limits, sample errors and duplicate-name errors without retrying or changing accounts.',
+    params: {
+      name: 'Name for the cloned voice, unique in your organization.',
+      provider: 'Voice provider. Only elevenlabs is supported.',
+    },
   },
-  'voices_delete-voice': {
+  voices_delete: {
     description: 'Delete a cloned voice by id, freeing a clone slot.',
+    params: { id: 'Cloned voice id from voices_list.' },
+  },
+  voices_get: {
+    description: 'Get one voice by id: its name, provider, preview URL and any usage restriction.',
+    params: {
+      id: 'Voice id from voices_list: a premade provider id or a cloned voice UUID.',
+      provider: 'Voice provider. Only elevenlabs is supported.',
+    },
   },
 
   // --- Text-to-speech ---
   tts_create: {
     description:
-      'Synthesize standalone speech audio from text. Use only when the user specifically asks for an audio file or voice preview. Do not use this for "make this image/video say X" lipsync requests — use create-lipsync with `script` and `voiceId` directly.',
+      'Synthesize standalone speech audio from text. Use only when the user specifically asks for an audio file or voice preview. Do not use this for "make this image/video say X" lipsync requests; use lipsync_create with `script` and `voiceId` directly.',
+    params: SPEECH_PARAMS,
   },
-
-  // --- Generate + poll ---
-  'generate_create-generation': {
+  'tts-jobs_create': {
     description:
-      'Create a lipsync video. Provide a video input (or an image for sync-3) and an audio input, each by `url` or `assetId`. Returns a generation `id` — call generate_get-generation with `wait: true` and omit `timeout` to use the API default. If still pending, poll the same id; when completed, read `outputUrl`. To choose which face to sync in a multi-person video, pass `options.active_speaker_detection` (auto_detect, or coordinates + frame_number).',
-    outputSchema: generationOutputSchema,
+      'Start an asynchronous speech synthesis job from text and return its job id. Use only when the user asks for a standalone audio file; for "make this image/video say X", use lipsync_create with `script` and `voiceId`. Read it with tts-jobs_get.',
+    params: SPEECH_PARAMS,
   },
-  'generate_get-generation': {
+  'tts-jobs_get': {
     description:
-      'Get a generation by id. Pass `wait: true` and omit `timeout` to use the API default. If still pending, poll the same generation id again; never resubmit the generation. When status is COMPLETED, copy the exact `structuredContent.outputUrl` string verbatim; signed URLs must not be reconstructed, shortened, or edited.',
-    outputSchema: generationOutputSchema,
-  },
-  'generate_get-generations': {
-    description:
-      'List recent generations for your organization. Use to find generation ids or check status.',
-  },
-  'generate_estimate-cost': {
-    description:
-      'Estimate Sync cost before generating. Supply model, duration in seconds, optional fps and reasoningEnabled. If the schema supports workflow=translate-and-dub, use it for both stages and show the returned breakdown; disclose excluded external provider charges. Otherwise this prices lip-sync only. Does not create jobs or reserve credits.',
-  },
-  'generations_get-by-id': {
-    description:
-      'Get a generation by id (organization-scoped). Returns status and, when COMPLETED, `outputUrl`.',
-    outputSchema: generationOutputSchema,
-  },
-  generations_delete: {
-    description:
-      'Delete a generation by id. Only terminal generations (COMPLETED/FAILED/REJECTED) can be deleted — deleting one that is still processing returns 409.',
-  },
-  'generations_estimate-cost': {
-    description:
-      'Estimate the credit cost of a generation before creating it. Returns estimated credits.',
-  },
-
-  // --- Projects (group generations + assets) ---
-  projects_create: {
-    description:
-      'Create a project to group related generations and assets. Pass the returned `id` as `projectId` on generate_create-generation or assets_create so they show up together in Studio.',
-  },
-  'projects_get-all': {
-    description:
-      'Search and paginate your accessible Sync projects. Use the returned id as projectId in create-lipsync to work in the same project as the Sync web app.',
-  },
-  projects_get: {
-    description: 'Get a project by id.',
-  },
-  projects_update: {
-    description: "Update a project's name, description, visibility, or mode.",
-  },
-  projects_delete: {
-    description:
-      'Delete a project. Generations and assets attached to it are not deleted — they just stop being grouped under it.',
+      'Read one speech synthesis job by id: its status, and the audio url and duration once it finishes, or its error.',
+    params: { id: 'Job id from tts-jobs_create.' },
   },
 };
 
 export function getOverride(toolName: string): ToolOverride | undefined {
-  return TOOL_OVERRIDES[toolName];
+  return (
+    TOOL_OVERRIDES[toolName] ??
+    GENERATION_OVERRIDES[toolName] ??
+    ASSET_PROJECT_OVERRIDES[toolName] ??
+    INVITATION_OVERRIDES[toolName]
+  );
 }

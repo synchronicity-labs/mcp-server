@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   closeHttpServerWithGrace,
   createRequestId,
+  createSessionHeapAdmission,
   encodeOAuthFormBody,
   extractBasicClientCredentials,
   getSessionRuntimeConfig,
   isAllowedMcpOrigin,
   listenWithCleanup,
+  rpcLogDetails,
   runSessionSweepSafely,
   sanitizeDiagnosticUrl,
   waitForHttpServerStartup,
@@ -183,8 +185,7 @@ describe('MCP session sweeping', () => {
 
     await expect(runSessionSweepSafely({ sweep }, logEvent)).resolves.toBeUndefined();
 
-    expect(logEvent).toHaveBeenCalledOnce();
-    expect(logEvent).toHaveBeenCalledWith('mcp_session_sweep_error', {
+    expect(logEvent).toHaveBeenCalledExactlyOnceWith('mcp_session_sweep_error', {
       error: expect.objectContaining({
         name: 'Error',
         message: 'sweep failed',
@@ -197,9 +198,10 @@ describe('MCP session sweeping', () => {
 describe('MCP session runtime config', () => {
   it('uses bounded defaults', () => {
     expect(getSessionRuntimeConfig({})).toEqual({
-      idleTtlMs: 30 * 60_000,
+      idleTtlMs: 10 * 60_000,
       maxSessions: 1_000,
-      sweepIntervalMs: 60_000,
+      maxInFlightRequests: 32,
+      sweepIntervalMs: 15_000,
       shutdownGraceMs: 10_000,
       telemetryIntervalMs: 15_000,
     });
@@ -217,6 +219,7 @@ describe('MCP session runtime config', () => {
     ).toEqual({
       idleTtlMs: 900_000,
       maxSessions: 250,
+      maxInFlightRequests: 32,
       sweepIntervalMs: 15_000,
       shutdownGraceMs: 5_000,
       telemetryIntervalMs: 7_500,
@@ -231,11 +234,83 @@ describe('MCP session runtime config', () => {
         MCP_RUNTIME_TELEMETRY_INTERVAL_MS: '0',
       }),
     ).toEqual({
-      idleTtlMs: 30 * 60_000,
+      idleTtlMs: 10 * 60_000,
       maxSessions: 1_000,
-      sweepIntervalMs: 60_000,
+      maxInFlightRequests: 32,
+      sweepIntervalMs: 15_000,
       shutdownGraceMs: 10_000,
       telemetryIntervalMs: 15_000,
     });
+  });
+});
+
+describe('MCP heap admission', () => {
+  it('collects reclaimable memory before refusing and avoids GC under normal load', () => {
+    let used = 61;
+    const collect = vi.fn(() => {
+      used = 40;
+    });
+    const admit = createSessionHeapAdmission({
+      readHeap: () => ({ used_heap_size: used, heap_size_limit: 100 }),
+      collect,
+    });
+    expect(admit()).toBe(true);
+    expect(collect).toHaveBeenCalledOnce();
+    expect(admit()).toBe(true);
+    expect(collect).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the heap bound and rate-limits collection during retained pressure', () => {
+    let time = 0;
+    const collect = vi.fn();
+    const admit = createSessionHeapAdmission({
+      readHeap: () => ({ used_heap_size: 60, heap_size_limit: 100 }),
+      collect,
+      now: () => time,
+    });
+    expect(admit()).toBe(false);
+    time = 29_999;
+    expect(admit()).toBe(false);
+    expect(collect).toHaveBeenCalledOnce();
+    time = 30_000;
+    expect(admit()).toBe(false);
+    expect(collect).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses conservatively when explicit collection is unavailable', () => {
+    const admit = createSessionHeapAdmission({
+      readHeap: () => ({ used_heap_size: 61, heap_size_limit: 100 }),
+    });
+    expect(admit()).toBe(false);
+  });
+});
+
+describe('request log details', () => {
+  it('names the tool a call runs, or a placeholder for an unexpected name', () => {
+    expect(rpcLogDetails('tools/call', { name: 'generations_get' })).toEqual({
+      tool: 'generations_get',
+    });
+    expect(rpcLogDetails('tools/call', { name: 'drop table; --' })).toEqual({
+      tool: '<other tool>',
+    });
+    expect(rpcLogDetails('tools/call', undefined)).toEqual({ tool: '<other tool>' });
+  });
+
+  it('names a Sync UI resource a client reads, and nothing else', () => {
+    expect(rpcLogDetails('resources/read', { uri: 'ui://sync/generation-status-v1.html' })).toEqual(
+      { resource: 'ui://sync/generation-status-v1.html' },
+    );
+    for (const uri of [
+      'https://example.com/a?token=secret',
+      'ui://sync/../../etc/passwd',
+      'file:///Users/someone/video.mp4',
+      42,
+    ])
+      expect(rpcLogDetails('resources/read', { uri })).toEqual({ resource: '<other resource>' });
+  });
+
+  it('adds nothing for other methods', () => {
+    expect(rpcLogDetails('tools/list', {})).toEqual({});
+    expect(rpcLogDetails('initialize', { clientInfo: { name: 'secret' } })).toEqual({});
   });
 });

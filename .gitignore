@@ -1,11 +1,16 @@
 node_modules/
 chatgpt-dist/
+chatgpt-plugin-dist/
+skills-dist/
 dist/
 .cache/
+temp/
 *.tsbuildinfo
 .env
 .DS_Store
 .env
 .env
+.revision
+chatgpt-plugin-*.zip
 
 __pycache__/

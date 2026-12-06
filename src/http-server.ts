@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
-import { InvalidRequestError, OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { getHeapStatistics } from 'node:v8';
+import { InitializeRequestSchema } from '@modelcontextprotocol/core';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import type { McpServer } from '@modelcontextprotocol/server';
 import {
   createOAuthMetadata,
+  InvalidRequestError,
   mcpAuthRouter,
-} from '@modelcontextprotocol/sdk/server/auth/router.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+  OAuthError,
+} from '@modelcontextprotocol/server-legacy/auth';
 import cors from 'cors';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import { appUploadHandler, createAppUploadCors } from './app-upload-relay.js';
+import { ASSET_THUMBNAIL_PLACEHOLDER } from './asset-thumbnail.js';
 import { runWithAuth } from './auth/async-context.js';
 import { requireBearerAuth } from './auth/bearer-auth.js';
 import {
@@ -19,12 +22,31 @@ import {
   ClientAuthenticationError,
   mergeBasicClientCredentials,
 } from './auth/client-credentials.js';
-import { oauthFailureDiagnostics, oauthGrantType } from './auth/oauth-diagnostics.js';
+import { namesOnlyHostedAgentCallbacks } from './auth/client-registration.js';
+import {
+  oauthFailureDiagnostics,
+  oauthGrantType,
+  oauthRequestDiagnostics,
+} from './auth/oauth-diagnostics.js';
 import { createOAuthProvider } from './auth/oauth-provider.js';
+import { resourceMetadataUrl } from './auth/resource-metadata.js';
+import { declaresCards } from './client-profile.js';
 import type { SyncMcpConfig } from './config.js';
+import { finalErrorHandler, requireStatusToken } from './http-errors.js';
+import { HttpSession, isSessionControlRequest } from './http-session.js';
 import { readOAuthResponseText } from './oauth-response.js';
+import {
+  createMcpRejectedCredentialLimit,
+  createMcpUserLimit,
+  createOAuthClientLimit,
+  createOAuthRejectedRequestLimit,
+  createRegistrationLimits,
+} from './rate-limits.js';
+import { REVISION } from './revision.js';
 import { HttpRequestMetrics, serializeError } from './runtime-diagnostics.js';
 import { SessionRegistry, sessionOwner } from './session-registry.js';
+import { SessionTelemetry } from './session-telemetry.js';
+import { type TelemetryQueue, TelemetrySession } from './telemetry/index.js';
 import { uploadRuntime } from './upload-runtime.js';
 
 export {
@@ -50,16 +72,55 @@ const OAUTH_FORM_FIELDS = [
 ] as const;
 const OPENAI_APPS_CHALLENGE_TOKEN =
   process.env.OPENAI_APPS_CHALLENGE_TOKEN || 'npwmwee4nxi0N3Rm14jmmsldnkv27qSnU3mY5rFCc5E';
-const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60_000;
+// Long enough for a host's discovery session to outlast one turn that waits on the user
+// (Claude.ai renders widgets through it); an idle session holds only its client name,
+// owner and flags, and a full table reclaims the oldest idle one rather than refusing.
+const DEFAULT_SESSION_IDLE_TTL_MS = 10 * 60_000;
 const DEFAULT_MAX_SESSIONS = 1_000;
-const DEFAULT_SESSION_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_SESSION_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 10_000;
 const DEFAULT_RUNTIME_TELEMETRY_INTERVAL_MS = 15_000;
 const MAX_REQUEST_ID_LENGTH = 128;
 
+// Leave room for existing requests, JSON/UI responses and GC. Never evict an
+// active session or replay an operation merely to admit a new connection.
+export function hasSessionHeapCapacity(
+  heap: Pick<
+    ReturnType<typeof getHeapStatistics>,
+    'used_heap_size' | 'heap_size_limit'
+  > = getHeapStatistics(),
+): boolean {
+  return heap.used_heap_size < heap.heap_size_limit * 0.6;
+}
+
+// Collect reclaimable objects before refusing new sessions. Bound full-GC work
+// during sustained pressure; keep the same headroom and never evict live work.
+export function createSessionHeapAdmission({
+  readHeap = getHeapStatistics,
+  collect = global.gc,
+  now = Date.now,
+}: {
+  readHeap?: () => Pick<ReturnType<typeof getHeapStatistics>, 'used_heap_size' | 'heap_size_limit'>;
+  collect?: () => void;
+  now?: () => number;
+} = {}): () => boolean {
+  let lastCollection = Number.NEGATIVE_INFINITY;
+  return () => {
+    if (hasSessionHeapCapacity(readHeap())) return true;
+    const time = now();
+    if (collect && time - lastCollection >= 30_000) {
+      lastCollection = time;
+      collect();
+      return hasSessionHeapCapacity(readHeap());
+    }
+    return false;
+  };
+}
+
 type SessionRuntimeConfig = {
   idleTtlMs: number;
   maxSessions: number;
+  maxInFlightRequests: number;
   sweepIntervalMs: number;
   shutdownGraceMs: number;
   telemetryIntervalMs: number;
@@ -77,6 +138,7 @@ export function getSessionRuntimeConfig(
   return {
     idleTtlMs: positiveInteger(env.MCP_SESSION_IDLE_TTL_MS, DEFAULT_SESSION_IDLE_TTL_MS),
     maxSessions: positiveInteger(env.MCP_MAX_SESSIONS, DEFAULT_MAX_SESSIONS),
+    maxInFlightRequests: positiveInteger(env.MCP_MAX_IN_FLIGHT_REQUESTS, 32),
     sweepIntervalMs: positiveInteger(
       env.MCP_SESSION_SWEEP_INTERVAL_MS,
       DEFAULT_SESSION_SWEEP_INTERVAL_MS,
@@ -206,6 +268,66 @@ export function isAllowedMcpOrigin(origin: string | undefined): boolean {
   }
 }
 
+/**
+ * What one request names, for its mcp_rpc_request log line: the tool a tools/call runs,
+ * and the resource a resources/read loads, so a widget such as the generation status card
+ * shows up when a client renders it. Only names of the expected shape are logged; anything
+ * else, which a client controls, is logged as a placeholder.
+ */
+export function rpcLogDetails(method: string, params: unknown): Record<string, string> {
+  const { name, uri } = asRecord(params);
+  if (method === 'tools/call')
+    return {
+      tool: typeof name === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(name) ? name : '<other tool>',
+    };
+  if (method === 'resources/read')
+    return {
+      resource:
+        typeof uri === 'string' && /^ui:\/\/sync\/[a-zA-Z0-9._-]{1,120}$/.test(uri)
+          ? uri
+          : '<other resource>',
+    };
+  return {};
+}
+
+/** The JSON-RPC methods a request carried and, for a single message, what it targeted. */
+function rpcSummary(messages: Record<string, unknown>[]): Record<string, unknown> {
+  const named = messages.filter(
+    (message): message is Record<string, unknown> & { method: string } =>
+      typeof message.method === 'string',
+  );
+  const [only, ...rest] = named;
+  if (!only) return {};
+  return {
+    rpcMethods: named.slice(0, 10).map((message) => message.method.slice(0, 80)),
+    ...(rest.length === 0 ? rpcLogDetails(only.method, only.params) : {}),
+  };
+}
+
+/** A hosted session's usage recorder; it records initialization once the reply succeeded. */
+function startUsageTelemetry(
+  queue: TelemetryQueue | undefined,
+  params: {
+    clientInfo: { name: string; version?: string };
+    protocolVersion?: string;
+    capabilities?: unknown;
+  },
+  referralSource: string | string[] | undefined,
+) {
+  if (!queue) return { session: undefined, record: () => {} };
+  const session = new TelemetrySession(queue, 'http', referralSource);
+  session.setClient(params.clientInfo.name, params.clientInfo.version);
+  return {
+    session,
+    record: (ownerKey: string, token: string) =>
+      session.initialized(
+        { protocolVersion: params.protocolVersion, capabilities: params.capabilities },
+        ownerKey,
+        token,
+      ),
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
 }
@@ -223,13 +345,23 @@ export function encodeOAuthFormBody(body: Record<string, unknown>): string {
 
 /** Complete each POST with a JSON response, including large HTML resources. */
 export function createHttpMcpTransport(
-  options: ConstructorParameters<typeof StreamableHTTPServerTransport>[0],
-): StreamableHTTPServerTransport {
-  return new StreamableHTTPServerTransport({ ...options, enableJsonResponse: true });
+  options: ConstructorParameters<typeof NodeStreamableHTTPServerTransport>[0],
+): NodeStreamableHTTPServerTransport {
+  return new NodeStreamableHTTPServerTransport({ ...options, enableJsonResponse: true });
 }
 
 export async function startHttpServer(
-  serverFactory: { createServer: () => McpServer; toolCount: number },
+  serverFactory: {
+    createServer: (
+      clientName?: string,
+      handshakeClientName?: string,
+      telemetry?: TelemetrySession,
+      mcpSessionId?: string,
+      rendersCards?: boolean,
+    ) => McpServer;
+    toolCount: number;
+    telemetry?: TelemetryQueue;
+  },
   config: SyncMcpConfig,
 ): Promise<void> {
   const log = (message: string) => {
@@ -241,8 +373,7 @@ export async function startHttpServer(
         timestamp: new Date().toISOString(),
         event,
         pod: process.env.HOSTNAME,
-        revision:
-          process.env.PORTER_TAG ?? process.env.GIT_SHA ?? process.env.K_REVISION ?? 'unknown',
+        revision: REVISION,
         ...details,
       })}\n`,
     );
@@ -263,7 +394,10 @@ export async function startHttpServer(
   });
 
   const issuerUrl = new URL(process.env.MCP_ISSUER_URL || `http://localhost:${config.port}`);
-  const oauthProvider = createOAuthProvider(config.baseUrl);
+  // Once the API reports a token's audience, only tokens issued for this server pass.
+  const oauthProvider = createOAuthProvider(config.baseUrl, config.oauthAuthorizationUrl, {
+    audiences: [new URL('/mcp', issuerUrl).href, issuerUrl.origin],
+  });
 
   if (config.chatgptApp?.uploadStorageOrigin) {
     app.use(
@@ -321,9 +455,16 @@ export async function startHttpServer(
     app.put('/app-upload', appUploadHandler);
   }
 
-  // Health check (unauthenticated)
+  app.get('/asset-placeholder.svg', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.type('image/svg+xml').send(ASSET_THUMBNAIL_PLACEHOLDER);
+  });
+
+  // Health check (unauthenticated). revision and startedAt let the post-deploy smoke
+  // check tell the deployed process from an old one that is still serving.
+  const startedAt = new Date().toISOString();
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok' });
+    res.json({ status: 'ok', revision: REVISION, startedAt });
   });
 
   app.get('/.well-known/openai-apps-challenge', (_req, res) => {
@@ -349,7 +490,8 @@ export async function startHttpServer(
   // let the Sync API validate the confidential client.
   app.use(['/token', '/revoke'], express.urlencoded({ extended: false }));
 
-  const oauthProxyRateLimit = rateLimit({ windowMs: 60_000, limit: 120 });
+  const oauthRejectedRequestLimit = createOAuthRejectedRequestLimit();
+  const oauthClientLimit = createOAuthClientLimit();
   const proxyOAuthFormRequest = async (
     path: 'token' | 'revoke',
     req: express.Request,
@@ -360,14 +502,18 @@ export async function startHttpServer(
     res.setHeader('Pragma', 'no-cache');
     const usesAuthorization = req.headers.authorization !== undefined;
     const body = asRecord(req.body);
+    const requestDiagnostics = {
+      requestId: res.locals.requestId,
+      oauthPath: path,
+      grantType: oauthGrantType(body.grant_type),
+      authorizationHeaderPresent: usesAuthorization,
+      ...oauthRequestDiagnostics(body, req.headers.authorization),
+    };
     const logOAuthFailure = (source: string, statusCode: number, response: unknown) => {
       logEvent('oauth_exchange_rejected', {
-        requestId: res.locals.requestId,
-        oauthPath: path,
+        ...requestDiagnostics,
         source,
         statusCode,
-        grantType: oauthGrantType(body.grant_type),
-        authorizationHeaderPresent: usesAuthorization,
         ...oauthFailureDiagnostics(response),
       });
     };
@@ -395,7 +541,7 @@ export async function startHttpServer(
       }
       const credentials = mergeBasicClientCredentials(body, req.headers.authorization);
       controller.signal.throwIfAborted();
-      const upstream = await fetch(new URL(`/v2/oauth/${path}`, config.baseUrl), {
+      const upstream = await fetch(`${config.baseUrl.replace(/\/$/, '')}/v2/oauth/${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: encodeOAuthFormBody(credentials),
@@ -405,13 +551,23 @@ export async function startHttpServer(
       const responseBody = await readOAuthResponseText(upstream, controller.signal);
       if (controller.signal.aborted || res.destroyed) return;
       if (!upstream.ok) logOAuthFailure('upstream', upstream.status, responseBody);
+      else {
+        logEvent('oauth_exchange_succeeded', {
+          ...requestDiagnostics,
+          source: 'upstream',
+          statusCode: upstream.status,
+        });
+      }
       if (upstream.status === 401 && usesAuthorization) {
         res.setHeader('WWW-Authenticate', BASIC_CHALLENGE);
       }
       const contentType = upstream.headers.get('content-type');
       if (contentType) res.setHeader('Content-Type', contentType);
-      // Revoking a refresh token can invalidate its entire access-token family.
-      if (path === 'revoke' && upstream.ok) oauthProvider.clearVerificationCache();
+      // Revoking a refresh token can invalidate its client's entire access-token family.
+      if (path === 'revoke' && upstream.ok)
+        oauthProvider.clearVerificationCache(
+          typeof credentials.client_id === 'string' ? credentials.client_id : undefined,
+        );
       res.status(upstream.status).send(responseBody);
     } catch (error) {
       if (res.destroyed) return;
@@ -447,11 +603,11 @@ export async function startHttpServer(
     }
   };
 
-  app.post('/token', oauthProxyRateLimit, (req, res) => {
+  app.post('/token', oauthRejectedRequestLimit, oauthClientLimit, (req, res) => {
     void proxyOAuthFormRequest('token', req, res);
   });
 
-  app.post('/revoke', oauthProxyRateLimit, (req, res) => {
+  app.post('/revoke', oauthRejectedRequestLimit, oauthClientLimit, (req, res) => {
     void proxyOAuthFormRequest('revoke', req, res);
   });
 
@@ -475,27 +631,45 @@ export async function startHttpServer(
     res.json(confidentialOAuthMetadata);
   });
 
+  // Registration limits replace the SDK's single per-address limit (rate-limits.ts).
+  app.post(
+    '/register',
+    express.json({ limit: '32kb' }),
+    createRegistrationLimits((req) =>
+      namesOnlyHostedAgentCallbacks(
+        (req.body as { redirect_uris?: unknown } | undefined)?.redirect_uris,
+      ),
+    ),
+  );
+
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
       issuerUrl,
       resourceServerUrl: mcpEndpointUrl,
       serviceDocumentationUrl,
+      clientRegistrationOptions: { rateLimit: false },
     }),
   );
 
-  // MCP endpoint — requires valid Bearer token, rate limited
-  const resourceMetadataUrl = new URL('/.well-known/oauth-protected-resource/mcp', issuerUrl).href;
-  const bearerAuth = requireBearerAuth({ verifier: oauthProvider, resourceMetadataUrl });
-  const mcpRateLimit = rateLimit({ windowMs: 60_000, limit: 120 });
+  // MCP endpoint: requires a valid Bearer token; rate limits are in rate-limits.ts.
+  const bearerAuth = requireBearerAuth({
+    verifier: oauthProvider,
+    resourceMetadataUrl: resourceMetadataUrl(config.port),
+  });
+  const mcpRejectedCredentialLimit = createMcpRejectedCredentialLimit();
+  const mcpUserLimit = createMcpUserLimit();
 
   const sessionRuntimeConfig = getSessionRuntimeConfig();
-  const sessionClientNames = new Map<string, string>();
-  const pendingTransports = new Set<StreamableHTTPServerTransport>();
-  const sessions = new SessionRegistry<StreamableHTTPServerTransport>({
+  const canAdmitRequest = createSessionHeapAdmission();
+  const sessionTelemetry = new SessionTelemetry(logEvent);
+  const sessions = new SessionRegistry<HttpSession>({
     idleTtlMs: sessionRuntimeConfig.idleTtlMs,
     maxSessions: sessionRuntimeConfig.maxSessions,
-    onRemove: (sessionId) => sessionClientNames.delete(sessionId),
+    canAdmit: canAdmitRequest,
+    onRemove: (sessionId, reason) => {
+      sessionTelemetry.close(sessionId, reason === 'closed' ? 'client_delete' : reason);
+    },
     onCloseError: (error) => {
       logEvent('mcp_session_close_error', { error: serializeError(error) });
     },
@@ -503,6 +677,22 @@ export async function startHttpServer(
 
   const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   eventLoopDelay.enable();
+  // Operators only: a signed-in user's token does not open it (http-errors.ts).
+  const statusAccess = requireStatusToken(process.env.MCP_STATUS_TOKEN);
+  app.get('/status', mcpRejectedCredentialLimit, statusAccess, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      sessions: sessions.stats(),
+      requests: {
+        inFlight: sessions.stats().inFlight,
+        limit: sessionRuntimeConfig.maxInFlightRequests,
+      },
+      memory: {
+        heapUsedBytes: process.memoryUsage().heapUsed,
+        heapLimitBytes: getHeapStatistics().heap_size_limit,
+      },
+    });
+  });
   const logRuntimeTelemetry = () => {
     const memory = process.memoryUsage();
     const resourceUsage = process.resourceUsage();
@@ -523,13 +713,14 @@ export async function startHttpServer(
       pid: process.pid,
       uptimeSeconds: Math.round(process.uptime()),
       sessions: sessions.stats(),
-      pendingTransports: pendingTransports.size,
       requests: requestMetrics.snapshot(),
       uploads: uploadRuntime.snapshot(),
+      ...(serverFactory.telemetry && { telemetry: serverFactory.telemetry.stats() }),
       memory: {
         rssBytes: memory.rss,
         heapUsedBytes: memory.heapUsed,
         heapTotalBytes: memory.heapTotal,
+        heapLimitBytes: getHeapStatistics().heap_size_limit,
         externalBytes: memory.external,
         arrayBuffersBytes: memory.arrayBuffers,
       },
@@ -569,7 +760,7 @@ export async function startHttpServer(
   app.use('/mcp', express.json());
 
   let shuttingDown = false;
-  app.all('/mcp', mcpRateLimit, bearerAuth, async (req, res) => {
+  app.all('/mcp', mcpRejectedCredentialLimit, bearerAuth, mcpUserLimit, async (req, res) => {
     const token = req.auth?.token;
     if (!token) {
       res.status(401).json({ error: 'Missing auth token' });
@@ -589,128 +780,143 @@ export async function startHttpServer(
     let reservation: ReturnType<typeof sessions.reserve>;
     let lease: ReturnType<typeof sessions.acquire>;
     let initializedSessionId: string | undefined;
-    let unregisteredTransport: StreamableHTTPServerTransport | undefined;
-
+    let recordInitialization: (ownerKey: string, token: string) => void = () => {};
+    // Verified user, OAuth client and organization: the session's owner for telemetry too.
+    const ownerKey = JSON.stringify([owner.sub, owner.clientId, owner.organizationId]);
     try {
-      const sessionId = req.headers['mcp-session-id'] as string | undefined;
-      let transport: StreamableHTTPServerTransport;
-
+      const suppliedId = req.headers['mcp-session-id'];
+      if (suppliedId !== undefined && typeof suppliedId !== 'string') {
+        res.status(400).json({ error: 'Invalid session header' });
+        return;
+      }
+      let sessionId = suppliedId;
+      let session: HttpSession;
+      const rpcMessages = (Array.isArray(req.body) ? req.body : [req.body]).map(asRecord);
       if (sessionId) {
         lease = sessions.acquire(sessionId, owner);
         if (!lease) {
+          logEvent('mcp_session_not_found', {
+            requestId: res.locals.requestId,
+            httpMethod: req.method,
+            ...sessionTelemetry.notFound(sessionId),
+            ...rpcSummary(rpcMessages),
+          });
           res.status(404).json({ error: 'Session not found' });
           return;
         }
-        transport = lease.transport;
+        session = lease.transport;
       } else {
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST, DELETE');
+          res.status(405).end();
+          return;
+        }
+        const init = InitializeRequestSchema.safeParse(req.body);
+        if (!init.success) {
+          res.status(400).json({ error: 'Initialize an MCP session before sending requests' });
+          return;
+        }
         reservation = sessions.reserve();
         if (!reservation) {
           res.setHeader('Retry-After', '60');
           res.status(503).json({ error: 'MCP session capacity reached' });
           return;
         }
-
-        transport = createHttpMcpTransport({
-          sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (sessionId) => {
-            if (!reservation) {
-              throw new Error('MCP session initialized without a capacity reservation');
-            }
-            lease = reservation.commit(sessionId, transport, owner);
-            reservation = undefined;
-            pendingTransports.delete(transport);
-            unregisteredTransport = undefined;
-            initializedSessionId = sessionId;
-          },
-        });
-        const send = transport.send.bind(transport);
-        transport.send = async (message, options) => {
-          if ('error' in message) {
+        const id = randomUUID();
+        sessionId = id;
+        initializedSessionId = id;
+        const usage = startUsageTelemetry(
+          serverFactory.telemetry,
+          init.data.params,
+          req.headers['x-mcp-referral'],
+        );
+        // Declared once, here: the session's later requests carry no handshake.
+        const rendersCards = declaresCards(init.data.params.capabilities);
+        recordInitialization = usage.record;
+        session = new HttpSession(
+          init.data.params.clientInfo.name.slice(0, 160),
+          (clientName, handshakeClientName) =>
+            serverFactory.createServer(
+              clientName,
+              handshakeClientName,
+              usage.session,
+              id,
+              rendersCards,
+            ),
+          (version) => sessionTelemetry.protocol(id, version),
+          (details) =>
             logEvent('mcp_rpc_error', {
-              code: message.error.code,
-              category: /not found/i.test(message.error.message) ? 'not_found' : 'protocol_error',
-            });
-          }
-          return send(message, options);
-        };
-        pendingTransports.add(transport);
-        unregisteredTransport = transport;
-        transport.onclose = () => {
-          pendingTransports.delete(transport);
-          if (transport.sessionId) {
-            void sessions.remove(transport.sessionId, 'closed', false);
-          }
-        };
-        const sessionServer = serverFactory.createServer();
-        const onInitialized = sessionServer.server.oninitialized;
-        sessionServer.server.oninitialized = () => {
-          onInitialized?.();
-          const clientVersion = sessionServer.server.getClientVersion();
-          // Identify host compatibility without logging credentials.
-          logEvent('mcp_client_initialized', {
-            clientName: clientVersion?.name?.slice(0, 160),
-            clientVersion: clientVersion?.version?.slice(0, 80),
-            capabilityNames: Object.keys(sessionServer.server.getClientCapabilities() ?? {}),
-          });
-          if (clientVersion?.name && transport.sessionId) {
-            sessionClientNames.set(transport.sessionId, clientVersion.name);
-          }
-        };
-        await sessionServer.connect(transport);
-      }
-
-      const clientName = transport.sessionId
-        ? sessionClientNames.get(transport.sessionId)
-        : undefined;
-      const rpcBody = asRecord(req.body);
-      const rpcParams = asRecord(rpcBody.params);
-      if (typeof rpcBody.method === 'string') {
-        logEvent('mcp_rpc_request', {
-          method: rpcBody.method.slice(0, 80),
-          clientName,
-          ...(rpcBody.method === 'resources/read'
-            ? {
-                resource:
-                  typeof rpcParams.uri === 'string' &&
-                  /^ui:\/\/sync\/[a-zA-Z0-9.-]+$/.test(rpcParams.uri)
-                    ? rpcParams.uri
-                    : '<other resource>',
-              }
-            : {}),
-          ...(rpcBody.method === 'tools/call'
-            ? {
-                tool:
-                  typeof rpcParams.name === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(rpcParams.name)
-                    ? rpcParams.name
-                    : '<other tool>',
-              }
-            : {}),
+              ...details,
+              sessionRef: sessionTelemetry.reference(id),
+            }),
+        );
+        lease = reservation.commit(id, session, owner);
+        reservation = undefined;
+        sessionTelemetry.start(id, session.clientName, init.data.params.protocolVersion);
+        res.setHeader('Mcp-Session-Id', id);
+        logEvent('mcp_session_created', {
+          sessionRef: sessionTelemetry.reference(id),
+          requestId: res.locals.requestId,
         });
       }
-      await runWithAuth(token, clientName, () => transport.handleRequest(req, res, req.body));
-
-      if (reservation) {
-        await transport.close();
-        unregisteredTransport = undefined;
+      const correlation = initializedSessionId
+        ? { sessionRef: sessionTelemetry.reference(sessionId) }
+        : sessionTelemetry.request(
+            sessionId,
+            rpcMessages.flatMap((message) =>
+              typeof message.method === 'string' ? [message.method] : [],
+            ),
+          );
+      if (req.method === 'DELETE') {
+        await sessions.remove(sessionId, 'closed');
+        res.status(200).end();
+        return;
       }
-    } catch (error) {
-      if (initializedSessionId) {
-        await sessions.remove(initializedSessionId, 'closed');
-      } else if (unregisteredTransport) {
-        if (unregisteredTransport.sessionId) {
-          sessionClientNames.delete(unregisteredTransport.sessionId);
+      // Let cancellation and lifecycle notifications through under pressure.
+      if (req.method === 'POST' && !isSessionControlRequest(req.body)) {
+        const refusal =
+          sessions.stats().inFlight > sessionRuntimeConfig.maxInFlightRequests
+            ? 'capacity'
+            : !canAdmitRequest()
+              ? 'memory'
+              : undefined;
+        if (refusal) {
+          sessions.recordRejection(refusal);
+          if (initializedSessionId) {
+            await sessions.remove(initializedSessionId, 'initialization_failed');
+            res.removeHeader('Mcp-Session-Id');
+          }
+          res.setHeader('Retry-After', '60');
+          res.status(503).json({ error: 'MCP request capacity reached' });
+          return;
         }
-        await unregisteredTransport.close().catch((closeError) => {
-          logEvent('mcp_session_close_error', { error: serializeError(closeError) });
+      }
+      for (const rpcBody of rpcMessages) {
+        if (typeof rpcBody.method !== 'string') continue;
+        logEvent('mcp_rpc_request', {
+          requestId: res.locals.requestId,
+          method: rpcBody.method.slice(0, 80),
+          ...correlation,
+          ...rpcLogDetails(rpcBody.method, rpcBody.params),
         });
       }
+      await runWithAuth(
+        token,
+        session.clientName,
+        () => session.handleRequest(req, res, !!initializedSessionId),
+        ownerKey,
+      );
+      if (initializedSessionId && res.statusCode >= 400)
+        await sessions.remove(initializedSessionId, 'initialization_failed');
+      else recordInitialization(ownerKey, token);
+    } catch (error) {
+      if (initializedSessionId)
+        await sessions.remove(initializedSessionId, 'initialization_failed');
       logEvent('mcp_handler_error', {
         requestId: res.locals.requestId,
         error: serializeError(error),
       });
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Internal server error' });
-      }
+      if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
     } finally {
       lease?.release();
       reservation?.release();
@@ -749,6 +955,8 @@ export async function startHttpServer(
     process.off('warning', onWarning);
     process.off('exit', onExit);
   };
+  app.use(finalErrorHandler(logEvent));
+
   const httpServer = await listenWithCleanup(
     () => app.listen(config.port),
     async (server) => {
@@ -773,7 +981,6 @@ export async function startHttpServer(
     logEvent('shutdown_started', {
       reason,
       sessions: sessions.stats(),
-      pendingTransports: pendingTransports.size,
       requests: requestMetrics.snapshot(),
     });
     logRuntimeTelemetry();
@@ -795,11 +1002,11 @@ export async function startHttpServer(
     if (runtimeStats.pending > 0 || runtimeStats.inFlight > 0) {
       logEvent('shutdown_grace_expired', { sessions: runtimeStats });
     }
+    // Hand the drained requests' events to the API; the deploy does not wait for it.
+    serverFactory.telemetry?.flush();
 
     // Freeze reservations before taking final snapshots so late initialization cannot escape cleanup.
     sessions.stopAccepting();
-    await Promise.allSettled([...pendingTransports].map((transport) => transport.close()));
-    pendingTransports.clear();
     await sessions.closeAll();
     const httpServerClose = await httpServerClosing;
     logEvent('shutdown_completed', {

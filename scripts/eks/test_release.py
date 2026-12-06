@@ -16,7 +16,7 @@ DIGEST = 'sha256:' + 'c' * 64
 
 def acceptance():
     end = datetime.now(timezone.utc) - timedelta(minutes=1)
-    return {'source_sha': SOURCE, 'image_digest': DIGEST, 'routing': 'alb',
+    return {'source_sha': SOURCE, 'image_digest': DIGEST,
             'delivery_sha256': release.delivery_fingerprint(),
             'checks': dict.fromkeys(release.CHECKS, 'passed'),
             'soak_started_at': (end - timedelta(hours=24)).isoformat(),
@@ -24,70 +24,86 @@ def acceptance():
             'evidence_url': 'https://example.com/acceptance'}
 
 
+def target_group(region):
+    return f'arn:aws:elasticloadbalancing:{region}:428519446578:targetgroup/mcp-test/0123456789abcdef'
+
+
 def app(env='dev', **kwargs):
-    if env != 'dev':
-        kwargs.setdefault('certificate', 'arn:aws:acm:' + ('us-west-1' if env == 'production-usw1' else 'us-east-1') + ':428519446578:certificate/test')
-    return release.application(env, SOURCE, DIGEST, REVISION,
-                               f'mcp.{"dev" if env == "dev" else "prod"}.sync-internal.com',
-                               'https://example.com/readiness', **kwargs)
+    if env == 'dev':
+        kwargs.setdefault('host', 'mcp.dev.sync-internal.com')
+    else:
+        kwargs.setdefault('target_group', target_group(
+            'us-west-1' if env == 'production-usw1' else 'us-east-1'))
+    return release.application(env, SOURCE, DIGEST, REVISION, 'https://example.com/readiness', **kwargs)
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_actual_kustomize_renders_each_environment_and_mode(self):
+    def test_actual_kustomize_renders_single_replica_in_each_environment(self):
         (release.ROOT / '.cache').mkdir(exist_ok=True)
-        for env in ['dev', 'production', 'production-usw1']:
-            for mode in ['alb', 'owner']:
-                with self.subTest(env=env, mode=mode):
-                    record = acceptance()
-                    record['routing'] = mode
-                    application = app(env, mode=mode, acceptance=record)
-                    docs = list(yaml.safe_load_all(release.render(application)))
-                    deployment = next(x for x in docs if x['kind'] == 'Deployment')
-                    pod = deployment['spec']['template']['spec']
-                    container = pod['containers'][0]
-                    variables = {x['name']: x.get('value') for x in container['env']}
-                    self.assertEqual(container['image'], release.IMAGE + '@' + DIGEST)
-                    maximum_upload_bytes = int(variables['MCP_UPLOAD_MAX_BYTES']) * int(variables['MCP_UPLOAD_CONCURRENCY'])
-                    tmp = next(v for v in pod['volumes'] if v['name'] == 'tmp')['emptyDir']
-                    self.assertGreater(int(tmp['sizeLimit'].removesuffix('Gi')) * 1024 ** 3, maximum_upload_bytes)
-                    self.assertEqual(container['resources']['requests']['ephemeral-storage'], tmp['sizeLimit'])
-                    self.assertEqual(deployment['spec']['replicas'], 3)
-                    self.assertEqual(pod['topologySpreadConstraints'][0]['minDomains'], 3)
-                    pdb = next(x for x in docs if x['kind'] == 'PodDisruptionBudget')
-                    self.assertEqual(pdb['spec']['minAvailable'], 2)
-                    self.assertEqual(deployment['spec']['strategy']['rollingUpdate']['maxUnavailable'], 0)
-                    self.assertEqual(variables['GIT_SHA'], SOURCE)
-                    self.assertEqual(variables['SYNC_BASE_URL'], 'https://api.sync.so' if env != 'dev' else 'https://dev-api.sync.so')
-                    self.assertEqual(bool(variables['MCP_REPLICA_SERVICE']), mode == 'owner')
-                    self.assertTrue(all(x['metadata']['namespace'] == 'sync-mcp' for x in docs))
-                    self.assertFalse(any(x['kind'] == 'Namespace' for x in docs))
+        for env, cluster in release.CLUSTERS.items():
+            with self.subTest(env=env):
+                application = app(env, acceptance=acceptance())
+                docs = list(yaml.safe_load_all(release.render(application)))
+                deployment = next(x for x in docs if x['kind'] == 'Deployment')
+                container = deployment['spec']['template']['spec']['containers'][0]
+                variables = {x['name']: x.get('value') for x in container['env']}
+                self.assertEqual(container['image'], release.IMAGE + '@' + DIGEST)
+                maximum_upload_bytes = int(variables['MCP_UPLOAD_MAX_BYTES']) * int(variables['MCP_UPLOAD_CONCURRENCY'])
+                tmp = next(v for v in deployment['spec']['template']['spec']['volumes'] if v['name'] == 'tmp')['emptyDir']
+                self.assertGreater(int(tmp['sizeLimit'].removesuffix('Gi')) * 1024 ** 3, maximum_upload_bytes)
+                self.assertEqual(container['resources']['requests']['ephemeral-storage'], tmp['sizeLimit'])
+                self.assertEqual(deployment['spec']['replicas'], 1)
+                self.assertEqual(deployment['spec']['strategy'], {'type': 'Recreate'})
+                self.assertEqual(variables['GIT_SHA'], SOURCE)
+                self.assertEqual(variables['SYNC_BASE_URL'], 'https://dev-api.sync.so' if env == 'dev' else 'https://api.sync.so')
+                self.assertEqual(variables['MCP_ISSUER_URL'], 'https://mcp.dev.sync-internal.com' if env == 'dev' else 'https://mcp.sync.so')
+                self.assertEqual(container['command'], ['node', 'scripts/run-with-doppler.mjs'])
+                self.assertNotIn('envFrom', container)
+                self.assertEqual([x for x in container['env'] if 'valueFrom' in x], [
+                    {'name': 'DOPPLER_TOKEN', 'valueFrom': {
+                        'secretKeyRef': {'name': 'sync-mcp-config', 'key': 'DOPPLER_TOKEN'}}}])
+                self.assertTrue(all(x['metadata']['namespace'] == 'sync-mcp' for x in docs))
+                self.assertFalse(any(x['kind'] in ('Namespace', 'Secret', 'PodDisruptionBudget') for x in docs))
+                if env == 'dev':
                     ingress = next(x for x in docs if x['kind'] == 'Ingress')
-                    annotations = ingress['metadata']['annotations']
-                    if env == 'dev':
-                        self.assertEqual(annotations['external-dns.alpha.kubernetes.io/hostname'], 'mcp.dev.sync-internal.com')
-                    else:
-                        self.assertEqual(annotations['external-dns.alpha.kubernetes.io/controller'], 'terraform')
-                        self.assertNotIn('external-dns.alpha.kubernetes.io/hostname', annotations)
-                        region = 'us-west-1' if env == 'production-usw1' else 'us-east-1'
-                        self.assertIn('acm:' + region + ':', annotations['alb.ingress.kubernetes.io/certificate-arn'])
-                        self.assertEqual(application['spec']['destination']['name'], 'sync-eks-prod-usw1' if env == 'production-usw1' else 'sync-eks-prod')
-                    self.assertIn('stickiness.enabled=' + ('true' if mode == 'alb' else 'false'), annotations['alb.ingress.kubernetes.io/target-group-attributes'])
-                    peers = [x for x in docs if x['metadata']['name'] == 'mcp-server-peers']
-                    self.assertEqual(len(peers), int(mode == 'owner'))
-                    if peers:
-                        self.assertEqual(peers[0]['spec']['clusterIP'], 'None')
-                    self.assertNotIn('automated', application['spec']['syncPolicy'])
+                    self.assertEqual(ingress['metadata']['annotations']['external-dns.alpha.kubernetes.io/hostname'], 'mcp.dev.sync-internal.com')
+                    self.assertFalse(any(x['kind'] == 'TargetGroupBinding' for x in docs))
+                else:
+                    binding = next(x for x in docs if x['kind'] == 'TargetGroupBinding')
+                    self.assertEqual(binding['spec'], {
+                        'targetGroupARN': target_group('us-west-1' if env == 'production-usw1' else 'us-east-1'),
+                        'serviceRef': {'name': 'sync-mcp', 'port': 80}, 'targetType': 'ip',
+                    })
+                    self.assertFalse(any(x['kind'] == 'Ingress' or
+                                         x['spec'].get('type') == 'LoadBalancer' for x in docs if 'spec' in x))
+                self.assertEqual(application['spec']['destination']['name'], cluster)
+                self.assertNotIn('automated', application['spec']['syncPolicy'])
 
-    def test_production_rejects_missing_or_wrong_region_certificate(self):
-        for certificate in ['', 'arn:aws:acm:us-east-1:428519446578:certificate/test']:
-            with self.subTest(certificate=certificate), self.assertRaisesRegex(ValueError, 'certificate'):
-                app('production-usw1', certificate=certificate, acceptance=acceptance())
+    def test_production_requires_a_regional_target_group_and_no_hostname(self):
+        for arn in ['', target_group('us-east-1'),
+                    target_group('us-west-1').replace('428519446578', '111111111111')]:
+            with self.subTest(arn=arn), self.assertRaisesRegex(ValueError, 'target group'):
+                app('production-usw1', target_group=arn, acceptance=acceptance())
+        with self.assertRaisesRegex(ValueError, 'hostnames are managed outside'):
+            app('production-usw1', host='mcp.prod.sync-internal.com', acceptance=acceptance())
+
+    def test_target_group_must_use_ip_targets_and_mcp_health_check(self):
+        arn = target_group('us-east-1')
+        group = {'TargetGroupArn': arn, 'TargetType': 'ip', 'Protocol': 'HTTP', 'HealthCheckPath': '/health'}
+        with patch('release.run', return_value=json.dumps({'TargetGroups': [group]})) as command:
+            release.validate_target_group(arn)
+            command.assert_called_once_with('aws', 'elbv2', 'describe-target-groups',
+                                            '--region', 'us-east-1', '--target-group-arns', arn)
+        for key, value in [('TargetType', 'instance'), ('Protocol', 'TCP'), ('HealthCheckPath', '/')]:
+            with patch('release.run', return_value=json.dumps({'TargetGroups': [{**group, key: value}]})):
+                with self.assertRaisesRegex(ValueError, 'target group'):
+                    release.validate_target_group(arn)
 
     def test_prod_refuses_missing_or_stale_acceptance(self):
         with self.assertRaises(ValueError):
             app('production')
         for field, value in [('source_sha', 'd' * 40), ('image_digest', 'sha256:' + 'e' * 64),
-                             ('routing', 'owner'), ('reviewed_by', ''),
+                             ('reviewed_by', ''),
                              ('delivery_sha256', '0' * 64),
                              ('soak_started_at', datetime.now(timezone.utc).isoformat())]:
             with self.subTest(field=field):
@@ -104,9 +120,9 @@ class ReleaseTests(unittest.TestCase):
     def test_refuses_public_host_wrong_environment_and_mutable_image(self):
         for host in ['mcp.sync.so', 'mcp.prod.sync-internal.com', 'bad.dev.sync-internal.com.evil.test']:
             with self.assertRaises(ValueError):
-                release.application('dev', SOURCE, DIGEST, REVISION, host, 'https://example.com')
+                release.application('dev', SOURCE, DIGEST, REVISION, 'https://example.com', host=host)
         with self.assertRaises(ValueError):
-            release.application('dev', SOURCE, 'latest', REVISION, 'mcp.dev.sync-internal.com', 'https://example.com')
+            release.application('dev', SOURCE, 'latest', REVISION, 'https://example.com', host='mcp.dev.sync-internal.com')
 
     def test_registry_requires_matching_digest_and_immutability(self):
         repository = json.dumps({'repositories': [{'imageTagMutability': 'IMMUTABLE', 'repositoryUri': release.IMAGE}]})
@@ -123,8 +139,9 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.validate_image(SOURCE, DIGEST)
 
-    def test_owner_to_alb_removes_retired_service_and_writes_receipt(self):
-        previous = app(mode='owner')
+    def test_deployment_prunes_retired_resources_and_writes_receipt(self):
+        previous = app()
+        previous['spec']['source']['path'] = 'previous-manifests'
         selected = app()
         synced = False
         def command(*args):
@@ -134,7 +151,7 @@ class ReleaseTests(unittest.TestCase):
             if args[:3] == ('argocd', 'app', 'sync'):
                 synced = '--prune' in args
             if args[:3] == ('argocd', 'app', 'wait'):
-                self.assertTrue(synced, 'Retired peers Service remains OutOfSync without pruning')
+                self.assertTrue(synced, 'Retired resources remain OutOfSync without pruning')
             if args[:3] == ('argocd', 'app', 'get'):
                 return json.dumps({'spec': selected['spec'], 'status': {
                     'sync': {'revision': REVISION},

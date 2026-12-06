@@ -1,14 +1,16 @@
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/client';
+import type { McpServer } from '@modelcontextprotocol/server';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { afterEach, expect, it } from 'vitest';
 import { runWithAuth } from './auth/async-context.js';
 import { createHttpClient } from './http-client.js';
 import { parseSpec } from './openapi/parser.js';
 import { createMcpServerFactory } from './server.js';
+import { asyncRequestListener, skipAccountReads } from './test-fixtures/request-listener.js';
+import { currentTools } from './test-fixtures/tool-names.js';
 import { projectId, translationInput, translationSpec } from './test-fixtures/translation.js';
 import { createTranslationTools } from './tools/translation.js';
 
@@ -42,41 +44,44 @@ async function fixture() {
     key?: string;
     body: unknown;
   }> = [];
-  const upstream = createServer(async (req, res) => {
-    res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api-json') {
-      res.end(JSON.stringify(translationSpec));
-      return;
-    }
-    let data = '';
-    for await (const chunk of req) data += chunk.toString();
-    calls.push({
-      path: req.url!,
-      token: req.headers.authorization,
-      source: req.headers['x-sync-source'] as string | undefined,
-      key: req.headers['idempotency-key'] as string | undefined,
-      body: data ? JSON.parse(data) : undefined,
-    });
-    if (req.headers.authorization === 'Bearer denied') {
-      res.statusCode = 403;
-      res.end(JSON.stringify({ message: 'Not allowed' }));
-    } else if (req.url === `/v2/projects/${projectId}`) {
-      res.end(JSON.stringify({ id: projectId }));
-    } else if (req.url === '/v2/generate/estimate-cost') {
-      res.end(JSON.stringify(externalEstimate));
-    } else if (req.url === '/v2/generate') {
-      res.end(
-        JSON.stringify({
-          id: '00000000-0000-4000-8000-000000000003',
-          status: 'PENDING',
-          input: 'private-input-must-not-leak',
-        }),
-      );
-    } else {
-      res.statusCode = 404;
-      res.end('{}');
-    }
-  });
+  const upstream = createServer(
+    asyncRequestListener(async (req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api-json') {
+        res.end(JSON.stringify(translationSpec));
+        return;
+      }
+      let data = '';
+      for await (const chunk of req) data += chunk.toString();
+      calls.push({
+        path: req.url!,
+        token: req.headers.authorization,
+        source: req.headers['x-sync-source'] as string | undefined,
+        key: req.headers['idempotency-key'] as string | undefined,
+        body: data ? JSON.parse(data) : undefined,
+      });
+      if (req.headers.authorization === 'Bearer denied') {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ message: 'Not allowed' }));
+      } else if (req.url === `/v2/projects/${projectId}`) {
+        res.end(JSON.stringify({ id: projectId }));
+      } else if (req.url === '/v2/generate/estimate-cost') {
+        res.end(JSON.stringify(externalEstimate));
+      } else if (req.url === '/v2/generate') {
+        res.end(
+          JSON.stringify({
+            id: '00000000-0000-4000-8000-000000000003',
+            status: 'PENDING',
+            input: 'private-input-must-not-leak',
+          }),
+        );
+      } else {
+        res.statusCode = 404;
+        res.end('{}');
+      }
+    }),
+  );
+  skipAccountReads(upstream);
   upstreams.push(upstream);
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
@@ -93,27 +98,35 @@ it('discovers the canonical language enum and submits through the hosted MCP bou
   const client = new Client({ name: 'openai-mcp', version: '1.0.0' });
   clients.push(client);
   await client.connect(clientTransport);
-  const tools = (await client.listTools()).tools;
-  expect(tools).toHaveLength(factory.toolCount);
-  expect(tools.some((tool) => tool.name === 'generate_create-generation')).toBe(false);
-  const options = await client.callTool({ name: 'get-translation-options', arguments: {} });
+  const tools = currentTools((await client.listTools()).tools);
+  // Every registered tool but lipsync_create-timeline, the ten feature-gated tools
+  // (scenes_detect, stems_separate, faces_*, shots_*, billing-payment-links_create),
+  // jobs_create-many and billing-plans_list, kept out of the ChatGPT app listing. Without
+  // generations_get in this spec there is no jobs_get-many.
+  expect(tools).toHaveLength(factory.toolCount - 13);
+  expect(tools.some((tool) => tool.name === 'generations_create')).toBe(false);
+  const options = await client.callTool({ name: 'dubbing_get-options', arguments: {} });
   expect(options.structuredContent).toEqual({
+    previewAvailable: false,
     targetLanguages: ['es', 'fr', 'ja'],
     sourceLanguages: ['auto', 'en', 'es', 'fr', 'ja'],
   });
   expect(calls).toEqual([]);
-  const tool = tools.find((tool) => tool.name === 'create-translate-and-dub')!;
+  const tool = tools.find((candidate) => candidate.name === 'dubbing_create')!;
   expect(tool.inputSchema.properties?.targetLang).toMatchObject({ enum: ['es', 'fr', 'ja'] });
   expect(tool.inputSchema.required).toContain('idempotencyKey');
   expect(tool._meta?.['openai/widgetAccessible']).toBe(true);
   expect(tool._meta?.securitySchemes).toEqual([{ type: 'oauth2', scopes: [] }]);
   const invalid = await client.callTool({
     name: tool.name,
-    arguments: { ...translationInput, targetLang: 'invalid' },
+    arguments: { ...translationInput, targetLang: 'invalid', projectIntent: 'explicit' },
   });
   expect(invalid.isError).toBe(true);
   expect(calls).toEqual([]);
-  const result = await client.callTool({ name: tool.name, arguments: translationInput });
+  const result = await client.callTool({
+    name: tool.name,
+    arguments: { ...translationInput, projectIntent: 'explicit' },
+  });
   expect(result.isError).not.toBe(true);
   expect(result.structuredContent).toEqual({
     id: '00000000-0000-4000-8000-000000000003',
@@ -141,7 +154,7 @@ it('carries the combined estimate through the authenticated MCP boundary without
   clients.push(client);
   await client.connect(clientTransport);
   const tool = (await client.listTools()).tools.find(
-    (item) => item.name === 'generate_estimate-cost',
+    (item) => item.name === 'generations_estimate-cost',
   )!;
   expect(tool.inputSchema.properties?.workflow).toMatchObject({
     enum: ['lipsync', 'translate-and-dub'],
@@ -150,11 +163,19 @@ it('carries the combined estimate through the authenticated MCP boundary without
   expect(tool._meta?.['openai/widgetAccessible']).toBe(true);
   const args = { model: 'sync-3', duration: 12, fps: 25, workflow: 'translate-and-dub' };
   const result = await runWithAuth('estimate-reader', 'openai-mcp', () =>
-    client.callTool({ name: tool.name, arguments: args }),
+    client.callTool({ name: tool.name, arguments: { ...args, projectIntent: 'explicit' } }),
   );
   expect(result.isError).not.toBe(true);
-  expect(result.structuredContent).toEqual(externalEstimate);
-  expect(calls).toEqual([
+  // The quote repeats what it priced, for the price check card.
+  expect(result.structuredContent).toEqual({
+    ...externalEstimate,
+    request: { model: 'sync-3', duration: 12, workflow: 'translate-and-dub' },
+  });
+  // The quote also reads the free allowance, beside the estimate, as the same caller.
+  expect(calls.filter((call) => call.path === '/v2/billing')).toMatchObject([
+    { token: 'Bearer estimate-reader', source: 'mcp:openai-mcp' },
+  ]);
+  expect(calls.filter((call) => call.path !== '/v2/billing')).toEqual([
     {
       path: '/v2/generate/estimate-cost',
       token: 'Bearer estimate-reader',

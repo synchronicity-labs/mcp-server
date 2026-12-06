@@ -15,7 +15,7 @@ def main():
     kube = ['kubectl', '--kubeconfig', args.kubeconfig, '--context', cluster, '--request-timeout=15s']
     checks = {
         'namespace': kube + ['get', 'namespace', 'sync-mcp', '-o', 'name'],
-        'secret_present': kube + ['get', 'secret', 'sync-mcp-runtime', '-n', 'sync-mcp', '-o', 'name'],
+        'secret_present': kube + ['get', 'secret', 'sync-mcp-config', '-n', 'sync-mcp', '-o', 'name'],
         'nodes_visible': kube + ['get', 'nodes', '-o', 'name'],
         'registry': ['aws', 'ecr', 'describe-repositories', '--region', 'us-east-1',
                      '--repository-names', 'sync-product/mcp-server', '--query',
