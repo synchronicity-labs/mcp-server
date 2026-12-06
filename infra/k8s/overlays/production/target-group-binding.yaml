@@ -1,0 +1,10 @@
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: sync-mcp
+spec:
+  serviceRef:
+    name: sync-mcp
+    port: 80
+  targetGroupARN: TARGET_GROUP_ARN
+  targetType: ip

@@ -436,6 +436,11 @@ Report vulnerabilities privately using the instructions in [the security policy]
 - [MCP Protocol](https://modelcontextprotocol.io) — Learn about the Model Context Protocol
 - [Sync Website](https://sync.so) — Sign up and get started
 
+## Product EKS migration
+
+[The EKS runbook](docs/eks-migration.md) covers dev acceptance, regional production
+staging, the separate Cloudflare cutover and rollback to Porter.
+
 ## License
 
 MIT

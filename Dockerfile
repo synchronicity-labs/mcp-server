@@ -39,7 +39,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/package.json ./
 COPY --from=prod-deps /app/node_modules ./node_modules
-COPY --from=build /app/scripts/check-mcp.mjs ./scripts/check-mcp.mjs
+COPY --from=build /app/scripts/check-mcp.mjs /app/scripts/run-with-doppler.mjs ./scripts/
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/.revision ./.revision
 COPY --from=build /app/chatgpt-dist ./chatgpt-dist

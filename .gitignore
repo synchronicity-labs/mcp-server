@@ -12,3 +12,5 @@ temp/
 .env
 .revision
 chatgpt-plugin-*.zip
+
+__pycache__/

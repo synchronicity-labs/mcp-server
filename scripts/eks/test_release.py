@@ -1,0 +1,209 @@
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+import subprocess
+import sys
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+import release
+
+SOURCE = 'a' * 40
+REVISION = 'b' * 40
+DIGEST = 'sha256:' + 'c' * 64
+
+
+def acceptance():
+    end = datetime.now(timezone.utc) - timedelta(minutes=1)
+    return {'source_sha': SOURCE, 'image_digest': DIGEST,
+            'delivery_sha256': release.delivery_fingerprint(),
+            'checks': dict.fromkeys(release.CHECKS, 'passed'),
+            'soak_started_at': (end - timedelta(hours=24)).isoformat(),
+            'soak_finished_at': end.isoformat(), 'reviewed_by': 'fixture reviewer',
+            'evidence_url': 'https://example.com/acceptance'}
+
+
+def target_group(region):
+    return f'arn:aws:elasticloadbalancing:{region}:428519446578:targetgroup/mcp-test/0123456789abcdef'
+
+
+def app(env='dev', **kwargs):
+    if env == 'dev':
+        kwargs.setdefault('host', 'mcp.dev.sync-internal.com')
+    else:
+        kwargs.setdefault('target_group', target_group(
+            'us-west-1' if env == 'production-usw1' else 'us-east-1'))
+    return release.application(env, SOURCE, DIGEST, REVISION, 'https://example.com/readiness', **kwargs)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_release_cli_renders_single_replica_in_each_environment(self):
+        for env, cluster in release.CLUSTERS.items():
+            with self.subTest(env=env):
+                with tempfile.TemporaryDirectory() as temp:
+                    output = Path(temp)
+                    command = [sys.executable, str(release.ROOT / 'scripts/eks/release.py'), 'render',
+                               '--environment', env, '--source', SOURCE, '--digest', DIGEST,
+                               '--revision', REVISION, '--readiness', 'https://example.com/readiness',
+                               '--output', temp]
+                    if env == 'dev':
+                        command += ['--host', 'mcp.dev.sync-internal.com']
+                    else:
+                        evidence = output / 'acceptance.json'
+                        evidence.write_text(json.dumps(acceptance()))
+                        region = 'us-west-1' if env == 'production-usw1' else 'us-east-1'
+                        command += ['--target-group', target_group(region), '--acceptance', str(evidence)]
+                    result = subprocess.run(command, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    application = yaml.safe_load((output / 'application.yaml').read_text())
+                    docs = list(yaml.safe_load_all((output / 'rendered.yaml').read_text()))
+                deployment = next(x for x in docs if x['kind'] == 'Deployment')
+                container = deployment['spec']['template']['spec']['containers'][0]
+                variables = {x['name']: x.get('value') for x in container['env']}
+                self.assertEqual(container['image'], release.IMAGE + '@' + DIGEST)
+                maximum_upload_bytes = int(variables['MCP_UPLOAD_MAX_BYTES']) * int(variables['MCP_UPLOAD_CONCURRENCY'])
+                tmp = next(v for v in deployment['spec']['template']['spec']['volumes'] if v['name'] == 'tmp')['emptyDir']
+                self.assertGreater(int(tmp['sizeLimit'].removesuffix('Gi')) * 1024 ** 3, maximum_upload_bytes)
+                self.assertEqual(container['resources']['requests']['ephemeral-storage'], tmp['sizeLimit'])
+                self.assertEqual(deployment['spec']['replicas'], 1)
+                self.assertEqual(deployment['spec']['strategy'], {'type': 'Recreate'})
+                self.assertEqual(variables['GIT_SHA'], SOURCE)
+                self.assertEqual(variables['SYNC_BASE_URL'], 'https://dev-api.sync.so' if env == 'dev' else 'https://api.sync.so')
+                self.assertEqual(variables['MCP_ISSUER_URL'], 'https://mcp.dev.sync-internal.com' if env == 'dev' else 'https://mcp.sync.so')
+                self.assertEqual(container['command'], ['node', 'scripts/run-with-doppler.mjs'])
+                self.assertNotIn('envFrom', container)
+                self.assertEqual([x for x in container['env'] if 'valueFrom' in x], [
+                    {'name': 'DOPPLER_TOKEN', 'valueFrom': {
+                        'secretKeyRef': {'name': 'sync-mcp-config', 'key': 'DOPPLER_TOKEN'}}}])
+                self.assertTrue(all(x['metadata']['namespace'] == 'sync-mcp' for x in docs))
+                self.assertFalse(any(x['kind'] in ('Namespace', 'Secret', 'PodDisruptionBudget') for x in docs))
+                if env == 'dev':
+                    ingress = next(x for x in docs if x['kind'] == 'Ingress')
+                    self.assertEqual(ingress['metadata']['annotations']['external-dns.alpha.kubernetes.io/hostname'], 'mcp.dev.sync-internal.com')
+                    self.assertFalse(any(x['kind'] == 'TargetGroupBinding' for x in docs))
+                else:
+                    binding = next(x for x in docs if x['kind'] == 'TargetGroupBinding')
+                    self.assertEqual(binding['spec'], {
+                        'targetGroupARN': target_group('us-west-1' if env == 'production-usw1' else 'us-east-1'),
+                        'serviceRef': {'name': 'sync-mcp', 'port': 80}, 'targetType': 'ip',
+                    })
+                    self.assertFalse(any(x['kind'] == 'Ingress' or
+                                         x['spec'].get('type') == 'LoadBalancer' for x in docs if 'spec' in x))
+                self.assertEqual(application['spec']['destination']['name'], cluster)
+                self.assertNotIn('automated', application['spec']['syncPolicy'])
+
+    def test_production_requires_a_regional_target_group_and_no_hostname(self):
+        for arn in ['', target_group('us-east-1'),
+                    target_group('us-west-1').replace('428519446578', '111111111111')]:
+            with self.subTest(arn=arn), self.assertRaisesRegex(ValueError, 'target group'):
+                app('production-usw1', target_group=arn, acceptance=acceptance())
+        with self.assertRaisesRegex(ValueError, 'hostnames are managed outside'):
+            app('production-usw1', host='mcp.prod.sync-internal.com', acceptance=acceptance())
+
+    def test_target_group_must_use_ip_targets_and_mcp_health_check(self):
+        arn = target_group('us-east-1')
+        group = {'TargetGroupArn': arn, 'TargetType': 'ip', 'Protocol': 'HTTP', 'HealthCheckPath': '/health'}
+        with patch('release.run', return_value=json.dumps({'TargetGroups': [group]})) as command:
+            release.validate_target_group(arn)
+            command.assert_called_once_with('aws', 'elbv2', 'describe-target-groups',
+                                            '--region', 'us-east-1', '--target-group-arns', arn)
+        for key, value in [('TargetType', 'instance'), ('Protocol', 'TCP'), ('HealthCheckPath', '/')]:
+            with patch('release.run', return_value=json.dumps({'TargetGroups': [{**group, key: value}]})):
+                with self.assertRaisesRegex(ValueError, 'target group'):
+                    release.validate_target_group(arn)
+
+    def test_prod_refuses_missing_or_stale_acceptance(self):
+        with self.assertRaises(ValueError):
+            app('production')
+        for field, value in [('source_sha', 'd' * 40), ('image_digest', 'sha256:' + 'e' * 64),
+                             ('reviewed_by', ''),
+                             ('delivery_sha256', '0' * 64),
+                             ('soak_started_at', datetime.now(timezone.utc).isoformat())]:
+            with self.subTest(field=field):
+                record = acceptance()
+                record[field] = value
+                with self.assertRaises(ValueError):
+                    app('production', acceptance=record)
+        for check in release.CHECKS:
+            record = acceptance()
+            record['checks'][check] = 'pending'
+            with self.assertRaises(ValueError):
+                app('production', acceptance=record)
+
+    def test_refuses_public_host_wrong_environment_and_mutable_image(self):
+        for host in ['mcp.sync.so', 'mcp.prod.sync-internal.com', 'bad.dev.sync-internal.com.evil.test']:
+            with self.assertRaises(ValueError):
+                release.application('dev', SOURCE, DIGEST, REVISION, 'https://example.com', host=host)
+        with self.assertRaises(ValueError):
+            release.application('dev', SOURCE, 'latest', REVISION, 'https://example.com', host='mcp.dev.sync-internal.com')
+
+    def test_registry_requires_matching_digest_and_immutability(self):
+        repository = json.dumps({'repositories': [{'imageTagMutability': 'IMMUTABLE', 'repositoryUri': release.IMAGE}]})
+        image = json.dumps({'imageDetails': [{'imageDigest': DIGEST}]})
+        with patch('release.run', side_effect=[repository, image]):
+            release.validate_image(SOURCE, DIGEST)
+        with patch('release.run', return_value=repository.replace(release.IMAGE, 'other-account/repository')):
+            with self.assertRaises(ValueError):
+                release.validate_image(SOURCE, DIGEST)
+        with patch('release.run', return_value=repository.replace('IMMUTABLE', 'MUTABLE')):
+            with self.assertRaises(ValueError):
+                release.validate_image(SOURCE, DIGEST)
+        with patch('release.run', side_effect=[repository, image.replace(DIGEST, 'other')]):
+            with self.assertRaises(ValueError):
+                release.validate_image(SOURCE, DIGEST)
+
+    def test_deployment_prunes_retired_resources_and_writes_receipt(self):
+        previous = app()
+        previous['spec']['source']['path'] = 'previous-manifests'
+        selected = app()
+        synced = False
+        def command(*args):
+            nonlocal synced
+            if args[:3] == ('argocd', 'app', 'list'):
+                return json.dumps([previous])
+            if args[:3] == ('argocd', 'app', 'sync'):
+                synced = '--prune' in args
+            if args[:3] == ('argocd', 'app', 'wait'):
+                self.assertTrue(synced, 'Retired resources remain OutOfSync without pruning')
+            if args[:3] == ('argocd', 'app', 'get'):
+                return json.dumps({'spec': selected['spec'], 'status': {
+                    'sync': {'revision': REVISION},
+                    'summary': {'images': [release.IMAGE + '@' + DIGEST]}}})
+            return ''
+        with tempfile.TemporaryDirectory() as temp, patch('release.run', side_effect=command):
+            release.deploy(selected, Path(temp))
+            receipt = json.loads((Path(temp) / 'release-receipt.json').read_text())
+            self.assertEqual(receipt['application'], selected)
+
+    def test_deploy_refuses_existing_app_owned_by_other_repository(self):
+        existing = deepcopy(app())
+        existing['spec']['source']['repoURL'] = 'https://example.com/other.git'
+        with tempfile.TemporaryDirectory() as temp, patch('release.run', return_value=json.dumps([existing])) as command:
+            with self.assertRaises(ValueError):
+                release.deploy(app(), Path(temp))
+            self.assertEqual(command.call_count, 1)
+
+class EnvironmentTests(unittest.TestCase):
+    def test_requires_reviewers_main_only_and_production_self_review_protection(self):
+        settings = {'protection_rules': [{'type': 'required_reviewers', 'reviewers': [{'id': 1}],
+                                         'prevent_self_review': True}],
+                    'deployment_branch_policy': {'custom_branch_policies': True, 'protected_branches': False}}
+        branches = {'branch_policies': [{'name': 'main', 'type': 'branch'}]}
+        with patch('release.run', side_effect=[json.dumps(settings), json.dumps(branches)]):
+            release.validate_environment('production')
+        for changed in [{}, {**settings, 'protection_rules': []},
+                        {**settings, 'protection_rules': [{'type': 'required_reviewers', 'reviewers': [{'id': 1}]}]}]:
+            with patch('release.run', return_value=json.dumps(changed)):
+                with self.assertRaises(ValueError):
+                    release.validate_environment('production')
+        branches['branch_policies'].append({'name': '*', 'type': 'tag'})
+        with patch('release.run', side_effect=[json.dumps(settings), json.dumps(branches)]):
+            with self.assertRaises(ValueError):
+                release.validate_environment('dev')
+
+
+if __name__ == '__main__':
+    unittest.main()
