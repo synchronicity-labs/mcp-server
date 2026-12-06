@@ -69,7 +69,7 @@ def validate_acceptance(record, source, digest):
     https_url(record['evidence_url'])
 
 
-def application(env, source, digest, revision, readiness, host='', acceptance=None, target_group=''):
+def application(env, source, digest, revision, readiness, *, host='', acceptance=None, target_group=''):
     require(env in CLUSTERS, 'Unknown environment')
     sha(source)
     sha(revision)
@@ -214,7 +214,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     acceptance = json.loads(args.acceptance.read_text()) if args.acceptance else None
-    app = application(args.environment, args.source, args.digest, args.revision, args.host,
+    app = application(args.environment, args.source, args.digest, args.revision,
                       args.readiness, host=args.host, acceptance=acceptance, target_group=args.target_group)
     if args.action == 'deploy':
         require(os.environ.get('GITHUB_REF') == 'refs/heads/main', 'Deploy only from the main workflow')

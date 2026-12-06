@@ -1,6 +1,8 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,12 +40,26 @@ def app(env='dev', **kwargs):
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_actual_kustomize_renders_single_replica_in_each_environment(self):
-        (release.ROOT / '.cache').mkdir(exist_ok=True)
+    def test_release_cli_renders_single_replica_in_each_environment(self):
         for env, cluster in release.CLUSTERS.items():
             with self.subTest(env=env):
-                application = app(env, acceptance=acceptance())
-                docs = list(yaml.safe_load_all(release.render(application)))
+                with tempfile.TemporaryDirectory() as temp:
+                    output = Path(temp)
+                    command = [sys.executable, str(release.ROOT / 'scripts/eks/release.py'), 'render',
+                               '--environment', env, '--source', SOURCE, '--digest', DIGEST,
+                               '--revision', REVISION, '--readiness', 'https://example.com/readiness',
+                               '--output', temp]
+                    if env == 'dev':
+                        command += ['--host', 'mcp.dev.sync-internal.com']
+                    else:
+                        evidence = output / 'acceptance.json'
+                        evidence.write_text(json.dumps(acceptance()))
+                        region = 'us-west-1' if env == 'production-usw1' else 'us-east-1'
+                        command += ['--target-group', target_group(region), '--acceptance', str(evidence)]
+                    result = subprocess.run(command, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    application = yaml.safe_load((output / 'application.yaml').read_text())
+                    docs = list(yaml.safe_load_all((output / 'rendered.yaml').read_text()))
                 deployment = next(x for x in docs if x['kind'] == 'Deployment')
                 container = deployment['spec']['template']['spec']['containers'][0]
                 variables = {x['name']: x.get('value') for x in container['env']}
