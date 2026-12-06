@@ -136,8 +136,8 @@ describe('feature-gated tools over stdio', () => {
   it.each([
     [['scene_detection'], ['scenes_detect']],
     [['stem_separation'], ['stems_separate']],
-    [['face_validation'], ['faces_detect', 'faces_get']],
-    [['lipsync_planning'], ['faces_get-timeline']],
+    [['face_validation'], ['faces_detect', 'faces_get', 'faces_get-timeline']],
+    [['lipsync_planning'], []],
     [['multispeaker'], []],
     [['face_detection'], []],
     [[], []],
@@ -308,6 +308,19 @@ describe('feature-gated tools on the hosted server', () => {
     expect(await gatedNames(chatgpt)).toEqual([]);
     expect(gatedInputs(await lipsyncInputs(chatgpt))).toEqual([]);
     expect(api.accountReads).toHaveLength(5);
+  });
+
+  it('lists the face timeline and people tools with face_validation alone', async () => {
+    const api = await stubApi(() => withFeatures(['face_validation']));
+    const factory = await createMcpServerFactory({
+      baseUrl: api.baseUrl,
+      transport: 'http',
+      port: 0,
+    });
+    const client = await hostedSession(factory, 'claude-ai', 'token-faces');
+    const names = (await client.listTools()).tools.map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(['faces_get-timeline', 'faces_get-people']));
+    expect(names.filter((name) => name.startsWith('shots_'))).toEqual([]);
   });
 
   it('hides them when the account read fails', async () => {
