@@ -34,7 +34,7 @@ export const generationOutputSchema = {
     .array(z.record(z.string(), z.unknown()))
     .optional()
     .describe(
-      'Only on a create: what the API did with a face point before starting. face_point_snapped: the point was just off one face (on hair, a hat or an ear) and was moved to its centre (from, to); tell the user which face is being lipsynced. face_point_unverified: no face was found at the point, which was sent unchanged and may fail; nearestFaces lists the faces found on that frame, so a retry can use a box center.',
+      'Only on a create: what the API changed or could not honour before starting. face_point_snapped: the point was just off one face (on hair, a hat or an ear) and was moved to its centre (from, to); tell the user which face is being lipsynced. face_point_unverified: no face was found at the point, which was sent unchanged and may fail; nearestFaces lists the faces found on that frame, so a retry can use a box center. active_speaker_detection_skipped_no_audio: auto_detect was asked for, but the video has no sound, so nobody can be heard talking and the default face is lipsynced; tell the user, and to choose the face, send frame_number and coordinates without auto_detect.',
     ),
 };
 
