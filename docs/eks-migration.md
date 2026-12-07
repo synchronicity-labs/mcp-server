@@ -3,7 +3,8 @@
 This change adds a manual staging workflow. Live dev acceptance, public cutover
 and Porter retirement are separate operations.
 
-Use Product AWS account `428519446578`, namespace `sync-mcp`, and these targets.
+Use Product AWS account `428519446578`, the existing `sync-api` namespace, and
+these targets.
 
 | Workflow environment | Cluster | AWS region |
 | --- | --- | --- |
@@ -11,18 +12,18 @@ Use Product AWS account `428519446578`, namespace `sync-mcp`, and these targets.
 | `production` | `sync-eks-prod` | `us-east-1` |
 | `production-usw1` | `sync-eks-prod-usw1` | `us-west-1` |
 
-Each target runs one replica, matching the current Porter deployment. Session
-state, upload grants and in-flight cancellation live in one process. Use the
-`Recreate` strategy to avoid routing a session across two revisions. Allow for a
-brief interruption during replacement and verify that clients reconnect. Stage
-East and West separately. Use one public origin until cross-pod routing and
-cross-region recovery have their own acceptance.
+Each target runs two MCP replicas with a rolling update, a PodDisruptionBudget
+requiring one healthy replica during voluntary disruption, and a preference
+for separate nodes. The [headless peer service](multi-replica.md) routes sessions
+and upload grants to their owning pod within the cluster. Losing that pod still
+requires a new session or grant. Stage East and West separately and use a single
+public origin until cross-region recovery has its own acceptance.
 
 ## Prerequisites
 
 | Component | Required configuration |
 | --- | --- |
-| Namespace | Provision `infra/k8s/bootstrap/namespace.yaml` in each target before Argo sync. Preserve the application-owned ClusterIP Service and non-privileged service account. |
+| Namespace | Confirm the existing `sync-api` namespace in each target. Argo owns only the MCP workload and its resources in that namespace, including its Services and non-privileged service account. Verify pod-to-pod TCP 3002 and cluster DNS for the internal headless peer Service. |
 | Image delivery | Use the immutable ECR repository `428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server`. Verify node pull access and use the existing scoped GitHub OIDC process for image publication and delivery verification. |
 | GitHub environments | Configure `eks-dev` and `eks-production` to accept only `main` and require reviewers. Prevent self-review for production. Set `EKS_PUBLISH_ROLE_ARN` for the dev/image workflow and `EKS_READ_ROLE_ARN` for deployment. The read role needs ECR reads and production target group discovery. Bind the OIDC trust to this repo and environment. |
 | Argo | Use the private `argocd.ops.sync-internal.com` endpoint through the existing CI Tailscale identity (`TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`, `tag:ci`). Verify the endpoint is reachable from the protected workflow. Use the existing scoped deployment credential mechanism for `ARGOCD_AUTH_TOKEN` and limit it to the MCP applications, intended destinations and repository. |
@@ -51,12 +52,14 @@ python3 -m venv .cache/eks-python
    and the reviewed manifest SHA. Verify the exact pod image, TLS, readiness,
    configuration, upstream API and monitoring. Use an authenticated private
    ChatGPT connector at the dev host. Dev uses `dev-api.sync.so`.
-4. Exercise login, token refresh, tool calls, uploads, two-user isolation,
-   deployment and loss of the running pod. Confirm clients can initialize a new
-   session and obtain new upload grants after replacement. Never retry a paid
-   call whose outcome is unknown. Soak for at least 24 hours and record resource
-   use, restarts, memory and latency. Keep credentials and session identifiers
-   out of logs and evidence.
+4. Exercise login, token refresh, tool calls, uploads, and two-user isolation
+   through both replicas. Confirm the replicas are on separate nodes, session and
+   upload requests reach their owner through either pod, and the surviving replica
+   keeps serving during a rollout or pod loss. Confirm clients can initialize a
+   new session and obtain new upload grants when their owner is replaced. Never
+   retry a paid call whose outcome is unknown. Soak for at least 24 hours and record
+   resource use, restarts, memory and latency. Keep credentials and session
+   identifiers out of logs and evidence.
 5. Review and commit `deploy/eks-dev-acceptance.json` with the same immutable
    source, digest and delivery fingerprint reported by the dev deployment. Use
    this shape and fill the fields with real evidence.

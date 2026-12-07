@@ -11,7 +11,7 @@ import {
   OAuthError,
 } from '@modelcontextprotocol/server-legacy/auth';
 import cors from 'cors';
-import express from 'express';
+import express, { type RequestHandler } from 'express';
 import { appUploadHandler, createAppUploadCors } from './app-upload-relay.js';
 import { ASSET_THUMBNAIL_PLACEHOLDER } from './asset-thumbnail.js';
 import { runWithAuth } from './auth/async-context.js';
@@ -42,6 +42,11 @@ import {
   createOAuthRejectedRequestLimit,
   createRegistrationLimits,
 } from './rate-limits.js';
+import {
+  createReplicaId,
+  createReplicaRouter,
+  getReplicaRoutingConfig,
+} from './replica-routing.js';
 import { REVISION } from './revision.js';
 import { HttpRequestMetrics, serializeError } from './runtime-diagnostics.js';
 import { SessionRegistry, sessionOwner } from './session-registry.js';
@@ -379,6 +384,7 @@ export async function startHttpServer(
     );
   };
   const requestMetrics = new HttpRequestMetrics();
+  const replicaConfig = getReplicaRoutingConfig();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -452,7 +458,7 @@ export async function startHttpServer(
   if (config.chatgptApp?.uploadStorageOrigin) {
     // No user bearer token enters the browser. The single-use ticket is issued only
     // after the authenticated assets/upload call has checked the account's limits.
-    app.put('/app-upload', appUploadHandler);
+    app.put('/app-upload', createReplicaRouter('upload', replicaConfig), appUploadHandler);
   }
 
   app.get('/asset-placeholder.svg', (_req, res) => {
@@ -756,11 +762,12 @@ export async function startHttpServer(
   }, sessionRuntimeConfig.sweepIntervalMs);
   sessionSweepInterval.unref();
 
-  // JSON body parsing for MCP requests
-  app.use('/mcp', express.json());
+  const parseMcpBody = express.json();
+  if (!replicaConfig) app.use('/mcp', parseMcpBody);
+  const parseOnOwner: RequestHandler = replicaConfig ? parseMcpBody : (_req, _res, next) => next();
 
   let shuttingDown = false;
-  app.all('/mcp', mcpRejectedCredentialLimit, bearerAuth, mcpUserLimit, async (req, res) => {
+  const handleMcpRequest: RequestHandler = async (req, res) => {
     const token = req.auth?.token;
     if (!token) {
       res.status(401).json({ error: 'Missing auth token' });
@@ -822,7 +829,7 @@ export async function startHttpServer(
           res.status(503).json({ error: 'MCP session capacity reached' });
           return;
         }
-        const id = randomUUID();
+        const id = replicaConfig ? createReplicaId(replicaConfig) : randomUUID();
         sessionId = id;
         initializedSessionId = id;
         const usage = startUsageTelemetry(
@@ -921,7 +928,18 @@ export async function startHttpServer(
       lease?.release();
       reservation?.release();
     }
-  });
+  };
+
+  // Verify and rate-limit before forwarding; only the owner receives parsed JSON.
+  app.all(
+    '/mcp',
+    mcpRejectedCredentialLimit,
+    bearerAuth,
+    mcpUserLimit,
+    createReplicaRouter('mcp', replicaConfig),
+    parseOnOwner,
+    handleMcpRequest,
+  );
 
   const onUncaughtException = (error: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
     logEvent('process_uncaught_exception', { origin, error: serializeError(error) });

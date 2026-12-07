@@ -4,3 +4,5 @@ resources:
 - deployment.yaml
 - service.yaml
 - serviceaccount.yaml
+- peer-service.yaml
+- pod-disruption-budget.yaml

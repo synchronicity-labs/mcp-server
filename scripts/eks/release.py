@@ -15,6 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 REPO = 'https://github.com/synchronicity-labs/mcp-server.git'
 IMAGE = '428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server'
+NAMESPACE = 'sync-api'
 CLUSTERS = {'dev': 'sync-eks-dev-blue', 'production': 'sync-eks-prod',
             'production-usw1': 'sync-eks-prod-usw1'}
 CHECKS = ('chatgpt', 'refresh', 'uploads', 'isolation', 'rollout', 'pod_loss',
@@ -112,7 +113,7 @@ def application(env, source, digest, revision, readiness, *, host='', acceptance
                          'annotations': {'sync.so/readiness': readiness, 'sync.so/source-sha': source}},
             'spec': {'project': 'default', 'source': {'repoURL': REPO, 'path': path,
                      'targetRevision': revision, 'kustomize': kustomize},
-                     'destination': {'name': CLUSTERS[env], 'namespace': 'sync-mcp'},
+                     'destination': {'name': CLUSTERS[env], 'namespace': NAMESPACE},
                      'syncPolicy': {'syncOptions': ['FailOnSharedResource=true']}}}
 
 

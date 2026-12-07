@@ -32,6 +32,9 @@ let activeHolds = 0;
 let clockOffset = 0;
 let release = deferred<void>();
 beforeAll(async () => {
+  // Exercise owner-tagged IDs through the real HTTP server.
+  vi.stubEnv('MCP_REPLICA_SERVICE', 'mcp-peers.default.svc.cluster.local');
+  vi.stubEnv('MCP_REPLICA_IP', '10.10.0.1');
   vi.stubEnv('MCP_MAX_IN_FLIGHT_REQUESTS', '2');
   vi.stubEnv('MCP_STATUS_TOKEN', 'operator-status-token');
   const realNow = Date.now;
@@ -171,6 +174,7 @@ async function initialize(token = 'owner') {
   expect(response.status).toBe(200);
   await response.text();
   const id = response.headers.get('mcp-session-id')!;
+  expect(id).toMatch(/^r1-0a0a0001-[a-f0-9]{64}$/);
   expect(id).toBeTruthy();
   const initialized = await request(id, token, 'POST', {
     jsonrpc: '2.0',

@@ -3,11 +3,14 @@ kind: Deployment
 metadata:
   name: sync-mcp
 spec:
-  replicas: 1
+  replicas: 2
   revisionHistoryLimit: 3
   progressDeadlineSeconds: 600
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: sync-mcp
@@ -21,6 +24,13 @@ spec:
       terminationGracePeriodSeconds: 90
       nodeSelector:
         kubernetes.io/os: linux
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: sync-mcp
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -47,6 +57,14 @@ spec:
           value: '2'
         - name: MCP_SHUTDOWN_GRACE_MS
           value: '45000'
+        - name: MCP_REPLICA_SERVICE
+          value: sync-mcp-peers.sync-api.svc.cluster.local
+        - name: MCP_REPLICA_PORT
+          value: '3002'
+        - name: MCP_REPLICA_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
         - name: MCP_ISSUER_URL
           value: https://MCP_HOST
         - name: SYNC_BASE_URL

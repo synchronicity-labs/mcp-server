@@ -40,7 +40,7 @@ def app(env='dev', **kwargs):
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_release_cli_renders_single_replica_in_each_environment(self):
+    def test_release_cli_renders_available_replicas_in_shared_namespace(self):
         for env, cluster in release.CLUSTERS.items():
             with self.subTest(env=env):
                 with tempfile.TemporaryDirectory() as temp:
@@ -68,8 +68,23 @@ class ReleaseTests(unittest.TestCase):
                 tmp = next(v for v in deployment['spec']['template']['spec']['volumes'] if v['name'] == 'tmp')['emptyDir']
                 self.assertGreater(int(tmp['sizeLimit'].removesuffix('Gi')) * 1024 ** 3, maximum_upload_bytes)
                 self.assertEqual(container['resources']['requests']['ephemeral-storage'], tmp['sizeLimit'])
-                self.assertEqual(deployment['spec']['replicas'], 1)
-                self.assertEqual(deployment['spec']['strategy'], {'type': 'Recreate'})
+                self.assertEqual(deployment['spec']['replicas'], 2)
+                self.assertEqual(deployment['spec']['strategy'], {
+                    'type': 'RollingUpdate', 'rollingUpdate': {'maxSurge': 1, 'maxUnavailable': 0},
+                })
+                selector = deployment['spec']['selector']['matchLabels']
+                budget = next(x for x in docs if x['kind'] == 'PodDisruptionBudget')
+                self.assertEqual(budget['spec'], {
+                    'minAvailable': 1, 'selector': {'matchLabels': selector},
+                })
+                peer = next(x for x in docs if x['metadata']['name'] == 'sync-mcp-peers')
+                self.assertEqual(peer['kind'], 'Service')
+                self.assertEqual(peer['spec']['clusterIP'], 'None')
+                self.assertTrue(peer['spec']['publishNotReadyAddresses'])
+                self.assertEqual(peer['spec']['selector'], selector)
+                self.assertEqual(variables['MCP_REPLICA_SERVICE'],
+                                 'sync-mcp-peers.sync-api.svc.cluster.local')
+                self.assertEqual(peer['spec']['ports'][0]['port'], int(variables['MCP_REPLICA_PORT']))
                 self.assertEqual(variables['GIT_SHA'], SOURCE)
                 self.assertEqual(variables['SYNC_BASE_URL'], 'https://dev-api.sync.so' if env == 'dev' else 'https://api.sync.so')
                 self.assertEqual(variables['MCP_ISSUER_URL'], 'https://mcp.dev.sync-internal.com' if env == 'dev' else 'https://mcp.sync.so')
@@ -77,9 +92,11 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn('envFrom', container)
                 self.assertEqual([x for x in container['env'] if 'valueFrom' in x], [
                     {'name': 'DOPPLER_TOKEN', 'valueFrom': {
-                        'secretKeyRef': {'name': 'sync-mcp-config', 'key': 'DOPPLER_TOKEN'}}}])
-                self.assertTrue(all(x['metadata']['namespace'] == 'sync-mcp' for x in docs))
-                self.assertFalse(any(x['kind'] in ('Namespace', 'Secret', 'PodDisruptionBudget') for x in docs))
+                        'secretKeyRef': {'name': 'sync-mcp-config', 'key': 'DOPPLER_TOKEN'}}},
+                    {'name': 'MCP_REPLICA_IP', 'valueFrom': {'fieldRef': {'fieldPath': 'status.podIP'}}},
+                ])
+                self.assertTrue(all(x['metadata']['namespace'] == 'sync-api' for x in docs))
+                self.assertFalse(any(x['kind'] in ('Namespace', 'Secret') for x in docs))
                 if env == 'dev':
                     ingress = next(x for x in docs if x['kind'] == 'Ingress')
                     self.assertEqual(ingress['metadata']['annotations']['external-dns.alpha.kubernetes.io/hostname'], 'mcp.dev.sync-internal.com')
@@ -93,6 +110,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertFalse(any(x['kind'] == 'Ingress' or
                                          x['spec'].get('type') == 'LoadBalancer' for x in docs if 'spec' in x))
                 self.assertEqual(application['spec']['destination']['name'], cluster)
+                self.assertEqual(application['spec']['destination']['namespace'], 'sync-api')
                 self.assertNotIn('automated', application['spec']['syncPolicy'])
 
     def test_production_requires_a_regional_target_group_and_no_hostname(self):

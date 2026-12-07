@@ -20,6 +20,9 @@ runs. Moved out of the README, which covers connecting a client.
 | `SYNC_CHATGPT_APP_RESOURCE_DOMAINS` | JSON array of exact HTTPS origins used for media playback | `[]` |
 | `MCP_ISSUER_URL` | OAuth issuer URL (HTTP transport only) | — |
 | `OAUTH_REGISTRATION_SECRET` | Shared secret for client registration (HTTP transport only) | — |
+| `MCP_REPLICA_SERVICE` | Headless Service DNS name that enables [session and upload routing](multi-replica.md) | unset |
+| `MCP_REPLICA_PORT` | Internal MCP peer port | `PORT` or `3002` |
+| `MCP_REPLICA_IP` | Private IPv4 pod address when `PORTER_POD_IP` is unavailable | unset |
 | `MCP_SESSION_IDLE_TTL_MS` | Idle time before an inactive HTTP session is closed | `600000` (10 min) |
 | `MCP_MAX_SESSIONS` | Maximum active and initializing HTTP sessions | `1000` |
 | `MCP_SESSION_SWEEP_INTERVAL_MS` | Interval for idle-session cleanup | `15000` (15 sec) |

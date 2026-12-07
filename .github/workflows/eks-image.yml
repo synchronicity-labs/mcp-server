@@ -83,7 +83,7 @@ jobs:
             < scripts/verify-chatgpt-package.mjs
           test "$(docker run --rm --network none --read-only --user 1000:1000 --tmpfs /tmp \
             --entrypoint node "$IMAGE:sha-$SOURCE_SHA-$ARCH" -e \
-            'require("node:fs").accessSync("scripts/run-with-doppler.mjs"); console.log(require("node:fs").readFileSync(".revision", "utf8").trim())')" = "$SOURCE_SHA"
+            'const fs = require("node:fs"); fs.accessSync("scripts/run-with-doppler.mjs"); fs.accessSync("dist/replica-routing.js"); console.log(fs.readFileSync(".revision", "utf8").trim())')" = "$SOURCE_SHA"
           if [ "$publish" = true ]; then docker push "$IMAGE:sha-$SOURCE_SHA-$ARCH"; fi
   publish:
     needs: build

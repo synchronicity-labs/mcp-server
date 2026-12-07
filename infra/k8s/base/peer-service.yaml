@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sync-mcp-peers
+spec:
+  clusterIP: None
+  # Keep draining owners discoverable until their pods are removed.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: sync-mcp
+  ports:
+  - name: http
+    port: 3002
+    targetPort: http
