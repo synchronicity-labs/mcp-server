@@ -11,7 +11,7 @@ import {
   OAuthError,
 } from '@modelcontextprotocol/server-legacy/auth';
 import cors from 'cors';
-import express, { type Request, type Response } from 'express';
+import express, { type RequestHandler } from 'express';
 import { appUploadHandler, createAppUploadCors } from './app-upload-relay.js';
 import { ASSET_THUMBNAIL_PLACEHOLDER } from './asset-thumbnail.js';
 import { runWithAuth } from './auth/async-context.js';
@@ -762,13 +762,12 @@ export async function startHttpServer(
   }, sessionRuntimeConfig.sweepIntervalMs);
   sessionSweepInterval.unref();
 
-  const mcpMiddleware = [mcpRejectedCredentialLimit, bearerAuth, mcpUserLimit];
-  // When routing between replicas, authenticate and forward the raw body before parsing.
-  if (replicaConfig) mcpMiddleware.push(createReplicaRouter('mcp', replicaConfig), express.json());
-  else app.use('/mcp', express.json());
+  const parseMcpBody = express.json();
+  if (!replicaConfig) app.use('/mcp', parseMcpBody);
+  const parseOnOwner: RequestHandler = replicaConfig ? parseMcpBody : (_req, _res, next) => next();
 
   let shuttingDown = false;
-  app.all('/mcp', mcpMiddleware, async (req: Request, res: Response) => {
+  const handleMcpRequest: RequestHandler = async (req, res) => {
     const token = req.auth?.token;
     if (!token) {
       res.status(401).json({ error: 'Missing auth token' });
@@ -929,7 +928,18 @@ export async function startHttpServer(
       lease?.release();
       reservation?.release();
     }
-  });
+  };
+
+  // Verify and rate-limit before forwarding; only the owner receives parsed JSON.
+  app.all(
+    '/mcp',
+    mcpRejectedCredentialLimit,
+    bearerAuth,
+    mcpUserLimit,
+    createReplicaRouter('mcp', replicaConfig),
+    parseOnOwner,
+    handleMcpRequest,
+  );
 
   const onUncaughtException = (error: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
     logEvent('process_uncaught_exception', { origin, error: serializeError(error) });
