@@ -110,7 +110,7 @@ beforeEach(async () => {
     });
     registries.push(registry);
     const app = express();
-    app.use(
+    app.all(
       '/mcp',
       (req, res, next) => {
         if (
@@ -246,13 +246,18 @@ async function initialize(pod = 0) {
   await res.text();
   return res.headers.get('mcp-session-id')!;
 }
-it('preserves compressed MCP bodies when entering a different replica', async () => {
+it('routes compressed MCP bodies across replicas on every accepted MCP path', async () => {
   const id = await initialize();
   expect((await rpc(3, id, { jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(
     202,
   );
-  for (const pod of [0, 3]) {
-    const response = await fetch(`${urls[pod]}/mcp`, {
+  for (const [pod, path] of [
+    [0, '/mcp'],
+    [3, '/mcp'],
+    [4, '/mcp/'],
+    [2, '/MCP/'],
+  ] as const) {
+    const response = await fetch(`${urls[pod]}${path}`, {
       method: 'POST',
       headers: {
         authorization: 'Bearer owner',
@@ -288,7 +293,7 @@ it('does not forward after the client disconnects during peer discovery', async 
     res.once('close', closed);
     next();
   });
-  app.use(
+  app.all(
     '/mcp',
     createReplicaRouter(
       'mcp',

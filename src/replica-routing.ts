@@ -79,7 +79,7 @@ function forwardHeaders(kind: 'mcp' | 'upload', req: Request, res: Response) {
   return headers;
 }
 
-/** Route to the live owning MCP pod, without retries or buffering media/SSE. */
+/** Mount on the matching endpoint and stream to its live owner without retries. */
 export function createReplicaRouter(
   kind: 'mcp' | 'upload',
   config = getReplicaRoutingConfig(),
@@ -106,7 +106,6 @@ export function createReplicaRouter(
   };
   return async (req, res, next) => {
     if (!config) return next();
-    if (kind === 'mcp' && !['/', '/mcp'].includes(req.path)) return next();
     const id = kind === 'mcp' ? req.headers['mcp-session-id'] : req.query.ticket;
     if (typeof id !== 'string') return next();
     const owner = ownerAddress(id);
