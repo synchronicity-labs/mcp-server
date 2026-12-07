@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:http';
 import { isIPv4 } from 'node:net';
-import type { RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 import ipaddr from 'ipaddr.js';
 
 export type ReplicaRoutingConfig = { address: string; service: string; port: number };
@@ -61,6 +61,24 @@ const RESPONSE_HEADERS = [
   'x-request-id',
 ] as const;
 
+function forwardHeaders(kind: 'mcp' | 'upload', req: Request, res: Response) {
+  const headers: Record<string, string | string[]> = { [FORWARDED]: '1' };
+  // JSON parsing happens on the owner, so preserve compression of the raw body.
+  if (kind === 'mcp' && req.headers['content-encoding'] !== undefined) {
+    headers['content-encoding'] = req.headers['content-encoding'];
+  }
+  for (const name of REQUEST_HEADERS) {
+    if (kind === 'upload' && name === 'authorization') continue;
+    const value = req.headers[name];
+    if (value !== undefined) headers[name] = value;
+  }
+  // Preserve the ingress-verified client IP across the extra internal hop.
+  // Never copy a caller-provided forwarding chain.
+  if (req.ip) headers['x-forwarded-for'] = req.ip;
+  if (typeof res.locals.requestId === 'string') headers['x-request-id'] = res.locals.requestId;
+  return headers;
+}
+
 /** Route to the live owning MCP pod, without retries or buffering media/SSE. */
 export function createReplicaRouter(
   kind: 'mcp' | 'upload',
@@ -90,7 +108,8 @@ export function createReplicaRouter(
     if (!config) return next();
     if (kind === 'mcp' && !['/', '/mcp'].includes(req.path)) return next();
     const id = kind === 'mcp' ? req.headers['mcp-session-id'] : req.query.ticket;
-    const owner = typeof id === 'string' ? ownerAddress(id) : undefined;
+    if (typeof id !== 'string') return next();
+    const owner = ownerAddress(id);
     // Legacy identifiers remain valid only on their original pod during rollout.
     if (!owner || owner === config.address) return next();
     res.setHeader('Cache-Control', 'no-store');
@@ -114,20 +133,7 @@ export function createReplicaRouter(
     }
     // Discovery can outlive the client. Do not start an orphaned operation.
     if (req.aborted || res.destroyed) return;
-    const headers: Record<string, string | string[]> = { [FORWARDED]: '1' };
-    // JSON parsing happens on the owner, so preserve compression of the raw body.
-    if (kind === 'mcp' && req.headers['content-encoding'] !== undefined) {
-      headers['content-encoding'] = req.headers['content-encoding'];
-    }
-    for (const name of REQUEST_HEADERS) {
-      if (kind === 'upload' && name === 'authorization') continue;
-      const value = req.headers[name];
-      if (value !== undefined) headers[name] = value;
-    }
-    // Preserve the ingress-verified client IP across the extra internal hop.
-    // Never copy a caller-provided forwarding chain.
-    if (req.ip) headers['x-forwarded-for'] = req.ip;
-    if (typeof res.locals.requestId === 'string') headers['x-request-id'] = res.locals.requestId;
+    const headers = forwardHeaders(kind, req, res);
     process.stderr.write(
       `${JSON.stringify({
         event: 'replica_request_routed',
@@ -144,7 +150,7 @@ export function createReplicaRouter(
         hostname: owner,
         port: config.port,
         method: req.method,
-        path: kind === 'mcp' ? '/mcp' : `/app-upload?ticket=${encodeURIComponent(String(id))}`,
+        path: kind === 'mcp' ? '/mcp' : `/app-upload?ticket=${encodeURIComponent(id)}`,
         headers,
         // Bound idle connections; normal long-running calls and uploads keep streaming.
         timeout: 15 * 60_000,

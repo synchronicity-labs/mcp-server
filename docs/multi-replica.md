@@ -1,9 +1,8 @@
 # Stateful MCP across replicas
 
 The HTTP transport keeps live SDK sessions and single-use upload grants in process
-memory. Randomly balancing subsequent requests across pods loses both. This release
-adds application-level owner routing so five or more pods can accept requests while
-all requests for an existing session or upload go to its owner.
+memory. Application-level owner routing lets multiple pods accept requests and
+relay each existing session or upload to its owner.
 
 ## Design and boundaries
 
@@ -33,7 +32,14 @@ all requests for an existing session or upload go to its owner.
 - Existing unprefixed IDs cannot be routed to an owner. They expire/reinitialize
   during rollout. Expect reconnects; do not claim zero-disruption upgrades.
 
-## Deployment (separate approval; not performed by this PR)
+## Product EKS deployment
+
+The [EKS release](eks-migration.md) configures two replicas and the
+`sync-mcp-peers` Service in the shared `sync-api` namespace, with the pod IP from
+the downward API. Validate reachability and recovery using the EKS runbook before
+moving public traffic. Owner routing operates within a single cluster.
+
+## Manual configuration for other deployments
 
 1. Apply `deploy/mcp-replica-peers.yaml` through the normal infrastructure process.
    Verify selectors match only this MCP deployment, DNS returns each pod IP, and
@@ -44,7 +50,7 @@ all requests for an existing session or upload go to its owner.
    - `MCP_REPLICA_PORT=3002`
    - Porter already supplies `PORTER_POD_IP` through the downward API. Other
      environments must set `MCP_REPLICA_IP` from `status.podIP`.
-3. Deploy the reviewed image to all five replicas. All replicas must run the new
+3. Deploy the reviewed image to all replicas. All replicas must run the new
    router with matching configuration. Do not enable it on only some replicas.
    Mixed old/new traffic can fail until rollout completes and clients reinitialize.
 4. Reopen a fresh ChatGPT conversation. Repeat read-only tool calls, token refresh,
@@ -57,7 +63,7 @@ all requests for an existing session or upload go to its owner.
 
 Rollback: restore the prior image/config through the normal release process. The
 prior image still requires a single instance or externally proven owner routing.
-Turning this feature off while keeping five randomly balanced replicas is not a
+Turning this feature off while keeping multiple randomly balanced replicas is not a
 safe rollback. Existing routed IDs and pending upload grants may require renewal.
 
 No listing/package metadata, tool schema, OAuth scope, storage CORS, or paid behavior

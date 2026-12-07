@@ -16,6 +16,9 @@ export type ParsedOperation = {
   parameters: ParsedParameter[];
   requestBody?: { schema: JsonSchema; contentType: string };
   isMultipart: boolean;
+  savedAssetDubbingVersion?: number;
+  studioDraftVersion?: number;
+  studioViewVersion?: number;
 };
 
 export type JsonSchema = Record<string, unknown>;

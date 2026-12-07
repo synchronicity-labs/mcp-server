@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ResourceMetadata } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { ResourceMetadata } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { combineSignals } from './abort-signals.js';
+import { MAX_PREVIOUS_CHATGPT_RELEASES } from './chatgpt-release.js';
 import type { SyncMcpConfig } from './config.js';
 import type { McpToolDefinition } from './tools/index.js';
 import { MCP_APP_RESOURCE_MIME_TYPE } from './tools/upload-widget.js';
@@ -49,9 +50,9 @@ export async function loadChatgptApp(
 ): Promise<ChatgptApp | undefined> {
   if (!config) return undefined;
   const { directory, domain, resourceDomains, connectDomains } = configSchema.parse(config);
-  // Recording review uses a local object URL before the user accepts/upload the take.
-  // This is a resource source only; backend connection origins remain exact HTTPS.
-  const resourceSources = [...resourceDomains, 'blob:'];
+  // Recording previews use object URLs; the verified bundle embeds Studio's font.
+  // Resource schemes do not expand backend connection origins.
+  const resourceSources = [...resourceDomains, 'blob:', 'data:'];
   const manifest = manifestSchema.parse(
     JSON.parse((await readBounded(join(directory, 'manifest.json'), 4096)).toString('utf8')),
   );
@@ -91,7 +92,7 @@ export async function loadChatgptAppReleases(
   if (!config) return [];
   const previous = z
     .array(z.string().min(1))
-    .max(8)
+    .max(MAX_PREVIOUS_CHATGPT_RELEASES)
     .parse(config.previousDirectories ?? []);
   const apps = await Promise.all(
     [config.directory, ...previous].map((directory) => loadChatgptApp({ ...config, directory })),
@@ -108,10 +109,10 @@ export function createOpenSyncAppTool(
   projects?: McpToolDefinition,
 ): McpToolDefinition {
   return {
-    name: 'open-sync-app',
-    title: 'Open Sync',
+    name: 'sync-app_open',
+    title: 'sync. labs',
     description:
-      'Open Sync to browse existing projects, choose media and configure a video generation. Requesting the interface does not start a generation or spend credits. The result only confirms the request; do not claim the interface rendered unless the user confirms it.',
+      'Opens the sync. labs app (sync. Studio) inside ChatGPT: an interactive view where the user uploads or picks media, browses their projects, and sets up a talking photo, lipsync video, Translate & Dub or Edit Dialogue job. Call it when the user asks to open sync. or Studio, or wants to upload files, choose media or configure a job visually rather than in chat. It returns only {requested: true, renderStatus: "awaiting_client"}: opening the app starts no generation and spends no credits, and the result does not confirm that the view rendered, so do not claim it did unless the user says so. The app does not make subtitle-only output, standalone MP3 voiceovers, trims or background-music mixes; explain that instead of opening it for those.',
     inputSchema: {},
     outputSchema: { requested: z.boolean(), renderStatus: z.literal('awaiting_client') },
     annotations: {

@@ -1,16 +1,35 @@
-FROM node:22-trixie-slim AS build
+FROM node:26-trixie-slim AS build
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
+# git fetches the pinned skills commit for package:skills; only this stage has it.
 RUN apt-get update \
   && apt-get upgrade -y \
+  && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
-COPY package.json package-lock.json ./
-RUN npm ci
+# Node 26 images no longer ship Corepack, so install the pnpm version pinned in
+# package.json with the bundled npm.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN npm install -g --no-fund --no-audit \
+  "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '').split('+')[0]")"
+RUN pnpm install --frozen-lockfile --ignore-scripts
 COPY . .
-RUN npm run build
-RUN npm run package:chatgpt
+# The deploy job writes the commit it builds to .revision; other builds record unknown.
+RUN [ -s .revision ] || echo unknown > .revision
+RUN pnpm run build
+RUN pnpm run package:chatgpt
+RUN pnpm run package:skills
 
-FROM node:22-trixie-slim
+# Production dependencies only, installed apart from the build's dev tooling.
+FROM node:26-trixie-slim AS prod-deps
+WORKDIR /app
+# Node 26 images no longer ship Corepack, so install the pnpm version pinned in
+# package.json with the bundled npm.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN npm install -g --no-fund --no-audit \
+  "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '').split('+')[0]")"
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts
+
+FROM node:26-trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 # Apply Debian security updates on top of the base image (notably openssl
@@ -18,14 +37,18 @@ WORKDIR /app
 RUN apt-get update \
   && apt-get upgrade -y \
   && rm -rf /var/lib/apt/lists/*
-COPY --from=build /app/package.json /app/package-lock.json ./
-RUN npm ci --omit=dev
+COPY --from=build /app/package.json ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=build /app/scripts/check-mcp.mjs /app/scripts/run-with-doppler.mjs ./scripts/
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/.revision ./.revision
 COPY --from=build /app/chatgpt-dist ./chatgpt-dist
+COPY --from=build /app/skills-dist ./skills-dist
+COPY --from=build /app/deploy/generation-status ./deploy/generation-status
 
 # Strip tooling the runtime never uses but that AWS Inspector flags via the
-# base image. The server starts with `node dist/cli.js`, so neither is needed
-# once prod deps are installed:
+# base image. The server starts with `node dist/cli.js`, and production
+# dependencies come from the build stage, so no package manager is needed:
 #  - the bundled npm CLI, whose vendored picomatch / brace-expansion /
 #    ip-address carry CVEs independent of our app dependencies.
 #  - Node's C headers, present only to build native addons; their vendored
@@ -36,6 +59,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 # Select the approved UI with the image, independent of stale legacy directory settings.
 ENV SYNC_CHATGPT_APP_RELEASES=/app/chatgpt-dist/releases.json
+ENV NODE_ENV=production
 
 EXPOSE 3002
-CMD ["node", "dist/cli.js", "--transport", "http", "--port", "3002"]
+CMD ["node", "--expose-gc", "dist/cli.js", "--transport", "http", "--port", "3002"]

@@ -1,0 +1,17 @@
+{
+  "repository": "https://github.com/synchronicity-labs/skills",
+  "commit": "69f6fe557014ce53c8d4191fd66f6820d8d1a8ac",
+  "skills": [
+    { "name": "setup", "policy": { "allow_implicit_invocation": false } },
+    { "name": "lipsync" },
+    { "name": "talking-photo" },
+    { "name": "ai-video-to-talking" },
+    { "name": "translate-and-dub" },
+    { "name": "edit-dialogue" },
+    { "name": "localize-campaign" },
+    { "name": "batch-lipsync" },
+    { "name": "troubleshoot" },
+    { "name": "sync-api" }
+  ],
+  "excluded": {}
+}

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { McpServer } from '@modelcontextprotocol/server';
 import express from 'express';
 import { describe, expect, it } from 'vitest';
 import { createHttpClient } from './http-client.js';
@@ -24,13 +24,13 @@ describe('HTTP cancellation versus response disconnect', () => {
     const aborted = deferred<void>();
     let generationPosts = 0;
     const api = express();
-    api.get('/v2/projects', async (_req, res) => {
+    api.post('/v2/projects', async (_req, res) => {
       res.on('close', () => {
         if (!res.writableEnded) aborted.resolve();
       });
       started.resolve();
       await release.promise;
-      res.json({ items: [{ id: 'project', name: 'Sync generations' }] });
+      res.json({ id: 'project' });
     });
     api.post('/v2/generate', (_req, res) => {
       generationPosts++;
@@ -44,7 +44,7 @@ describe('HTTP cancellation versus response disconnect', () => {
     registerTools(
       mcp,
       createAppTools(createHttpClient(baseUrl)).map((tool) => {
-        if (tool.name !== 'create-lipsync' || tool.resultFormat === 'mcp') return tool;
+        if (tool.name !== 'lipsync_create' || tool.resultFormat === 'mcp') return tool;
         return {
           ...tool,
           handler: async (args, context) => {
@@ -58,7 +58,7 @@ describe('HTTP cancellation versus response disconnect', () => {
         };
       }),
     );
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID });
+    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: randomUUID });
     await mcp.connect(transport);
     const app = express();
     app.use(express.json());
@@ -95,7 +95,7 @@ describe('HTTP cancellation versus response disconnect', () => {
           id: 2,
           method: 'tools/call',
           params: {
-            name: 'create-lipsync',
+            name: 'lipsync_create',
             arguments: { videoAssetId: 'video', audioAssetId: 'audio' },
           },
         },

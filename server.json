@@ -1,0 +1,50 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.synchronicity-labs/mcp-server",
+  "title": "sync. labs",
+  "description": "Lipsync videos, dub them into other languages, make talking videos and open sync. Studio.",
+  "version": "0.3.44",
+  "websiteUrl": "https://sync.so",
+  "repository": {
+    "url": "https://github.com/synchronicity-labs/mcp-server",
+    "source": "github",
+    "id": "1181459491"
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/synchronicity-labs/mcp-server/f53a9ddf864f58a24c3b206d2d2fa79e61c0567b/chatgpt-plugin/assets/logo.png",
+      "mimeType": "image/png",
+      "sizes": ["256x256"]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.sync.so/mcp"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@sync.so/mcp-server",
+      "version": "0.3.44",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SYNC_API_KEY",
+          "description": "sync. API key from https://sync.so/settings/api-keys. Without one, the server starts a device login on first run.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "SYNC_MCP_TOOLSETS",
+          "description": "Comma-separated toolsets to list: default, lipsync, dubbing, assets, projects, transcription, voices, admin or all. Defaults to the hosted server's tools without deletes or voice cloning.",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,4 +1,12 @@
+import { MCP_EVENTS_OPERATION_ID, MCP_EVENTS_PATH } from '../telemetry/index.js';
 import type { JsonSchema, OpenApiSpec, ParsedOperation, ParsedParameter } from './types.js';
+
+/** POST /v2/feedback, read by feedback_send (tools/feedback.ts). */
+export const FEEDBACK_OPERATION_ID = 'agentFeedback_submit';
+
+/** POST /v2/billing/approval-links, read by billing-approval-links_create. */
+export const APPROVAL_LINKS_PATH = '/v2/billing/approval-links';
+export const APPROVAL_LINKS_OPERATION_ID = 'billingApprovalLinks_create';
 
 const HTTP_METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
 
@@ -13,7 +21,26 @@ const ALLOWED_TAGS = new Set([
   'text-to-speech',
   'transcriptions',
   'dialogue edits',
+  'dubbing',
+  'audio trims',
+  'invitations',
+  // Read by the curated batches_* tools; createTools generates none from it.
+  'batch',
 ]);
+
+// POST operations outside the allowed tags that the server reads by exact path and
+// operation: collectors, and approval links (tagged Billing, whose other operations stay
+// out). The MCP events collector only tells the server that the API takes usage events.
+const COLLECTORS: Record<string, string> = {
+  '/v2/analytics/chatgpt-events': 'analytics_captureChatgptEvent',
+  [MCP_EVENTS_PATH]: MCP_EVENTS_OPERATION_ID,
+  '/v2/feedback': FEEDBACK_OPERATION_ID,
+  [APPROVAL_LINKS_PATH]: APPROVAL_LINKS_OPERATION_ID,
+};
+
+function isCollector(path: string, method: string, operationId: string | undefined): boolean {
+  return method === 'post' && Object.hasOwn(COLLECTORS, path) && COLLECTORS[path] === operationId;
+}
 
 export function parseSpec(spec: OpenApiSpec): ParsedOperation[] {
   const operations: ParsedOperation[] = [];
@@ -24,7 +51,11 @@ export function parseSpec(spec: OpenApiSpec): ParsedOperation[] {
       if (!operation) continue;
 
       const tags = operation.tags ?? [];
-      if (!tags.some((t) => ALLOWED_TAGS.has(t.toLowerCase()))) continue;
+      if (
+        !isCollector(path, method, operation.operationId) &&
+        !tags.some((t) => ALLOWED_TAGS.has(t.toLowerCase()))
+      )
+        continue;
 
       const operationId = operation.operationId;
       if (!operationId) continue;
@@ -43,6 +74,9 @@ export function parseSpec(spec: OpenApiSpec): ParsedOperation[] {
         parameters,
         requestBody,
         isMultipart,
+        ...(operation['x-sync-studio-drafts'] === 1 ? { studioDraftVersion: 1 } : {}),
+        ...(operation['x-sync-studio-views'] === 1 ? { studioViewVersion: 1 } : {}),
+        ...(operation['x-sync-saved-asset-dubbing'] === 1 ? { savedAssetDubbingVersion: 1 } : {}),
       });
     }
   }
@@ -135,4 +169,18 @@ export function resolveSchemaRefs(schema: JsonSchema, spec: OpenApiSpec): JsonSc
     }
   }
   return result;
+}
+
+/** Read a property through the DTO wrappers emitted by the API. */
+export function schemaProperty(
+  schema: JsonSchema | undefined,
+  name: string,
+): JsonSchema | undefined {
+  const properties = schema?.properties as Record<string, JsonSchema> | undefined;
+  if (properties?.[name]) return properties[name];
+  for (const member of (schema?.allOf as JsonSchema[] | undefined) ?? []) {
+    const found = schemaProperty(member, name);
+    if (found) return found;
+  }
+  return undefined;
 }

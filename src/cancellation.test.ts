@@ -1,6 +1,5 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHttpClient, type HttpClient, UPSTREAM_REQUEST_TIMEOUT_MS } from './http-client.js';
 import { registerTools } from './server.js';
@@ -32,12 +31,9 @@ afterEach(() => {
 });
 
 describe('explicit MCP cancellation', () => {
-  it.each([
-    true,
-    false,
-  ])('stops after project search even if the upstream ignores abort (existing=%s)', async (existing) => {
+  it('stops after project creation even if the upstream ignores abort', async () => {
     const started = deferred<AbortSignal>();
-    const result = deferred<{ items: Array<{ id: string; name: string }> }>();
+    const result = deferred<{ id: string }>();
     const finished = deferred<void>();
     const request = vi.fn<HttpClient['request']>(async (_method, path, options) => {
       if (path === '/v2/projects') {
@@ -49,7 +45,7 @@ describe('explicit MCP cancellation', () => {
     });
     const server = new McpServer({ name: 'cancellation-test', version: '1' });
     const tools = createAppTools({ request }).map((tool) => {
-      if (tool.name !== 'create-lipsync' || tool.resultFormat === 'mcp') return tool;
+      if (tool.name !== 'lipsync_create' || tool.resultFormat === 'mcp') return tool;
       return {
         ...tool,
         handler: async (args: Record<string, unknown>, context?: ToolRequestContext) => {
@@ -70,10 +66,9 @@ describe('explicit MCP cancellation', () => {
     try {
       const call = client.callTool(
         {
-          name: 'create-lipsync',
+          name: 'lipsync_create',
           arguments: { videoAssetId: 'owned-video', audioAssetId: 'owned-audio' },
         },
-        undefined,
         { signal: cancel.signal },
       );
       const rejected = expect(call).rejects.toThrow();
@@ -81,10 +76,10 @@ describe('explicit MCP cancellation', () => {
       cancel.abort(new Error('user cancelled'));
       await rejected;
       expect(upstreamSignal.aborted).toBe(true);
-      result.resolve({ items: existing ? [{ id: 'project', name: 'Sync generations' }] : [] });
+      result.resolve({ id: 'project' });
       await finished.promise;
       expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([
-        ['get', '/v2/projects'],
+        ['post', '/v2/projects'],
       ]);
     } finally {
       await client.close();

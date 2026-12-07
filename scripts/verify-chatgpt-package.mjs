@@ -3,15 +3,17 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 
 // Also runs via stdin inside the final production image, without network or credentials.
 const { createMcpServerFactory } = await import(pathToFileURL(resolve('dist/server.js')));
+const { MAX_PREVIOUS_CHATGPT_RELEASES } = await import(
+  pathToFileURL(resolve('dist/chatgpt-release.js'))
+);
 const root = resolve(process.argv[2] ?? 'chatgpt-dist');
 const { current, previous } = JSON.parse(await readFile(resolve(root, 'releases.json'), 'utf8'));
 const releases = [current, ...previous];
-assert(releases.length > 0 && releases.length <= 9);
+assert(releases.length > 0 && releases.length <= MAX_PREVIOUS_CHATGPT_RELEASES + 1);
 globalThis.fetch = async () => Response.json({ openapi: '3.0.0', paths: {} });
 const { resolveConfig } = await import(pathToFileURL(resolve('dist/config.js')));
 if (process.argv.includes('--require-image-config')) {
@@ -35,9 +37,9 @@ const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 await server.connect(serverTransport);
 await client.connect(clientTransport);
 try {
-  const tool = (await client.listTools()).tools.find((entry) => entry.name === 'open-sync-app');
+  const tool = (await client.listTools()).tools.find((entry) => entry.name === 'sync-app_open');
   assert.equal(tool?._meta?.ui?.resourceUri, `ui://sync/app-${releases[0]}.html`);
-  const opened = await client.callTool({ name: 'open-sync-app', arguments: {} });
+  const opened = await client.callTool({ name: 'sync-app_open', arguments: {} });
   assert.equal(opened.isError, undefined);
   assert.deepEqual(opened.structuredContent, { requested: true, renderStatus: 'awaiting_client' });
   for (const digest of releases) {
@@ -50,6 +52,17 @@ try {
     assert.deepEqual(contents[0]._meta.ui.permissions, { camera: {}, microphone: {} });
     assert(contents[0]._meta.ui.csp.resourceDomains.includes('blob:'));
     console.log(`MCP served verified frontend ${release.commit}: ${digest}`);
+  }
+  // The image serves the pinned skills (scripts/package-skills.mjs) as skill:// resources.
+  if (process.argv.includes('--require-image-config')) {
+    const { contents } = await client.readResource({ uri: 'skill://index.json' });
+    const { skills } = JSON.parse(contents[0].text);
+    assert(skills.length > 0, 'The image serves no skills.');
+    for (const { url } of skills) {
+      const skill = await client.readResource({ uri: url });
+      assert.match(skill.contents[0].text, /^---\nname: /);
+    }
+    console.log(`MCP served ${skills.length} skills: ${skills.map((s) => s.name).join(', ')}`);
   }
 } finally {
   await client.close();

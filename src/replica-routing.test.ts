@@ -4,11 +4,12 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import express from 'express';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { appUploadHandler, relayUploadTool } from './app-upload-relay.js';
+import { HttpSession } from './http-session.js';
 import {
   createReplicaId,
   createReplicaRouter,
@@ -53,7 +54,7 @@ vi.mock('node:https', async () => {
   };
 });
 const servers: Server[] = [];
-const registries: SessionRegistry<StreamableHTTPServerTransport>[] = [];
+const registries: SessionRegistry<HttpSession>[] = [];
 const addresses = Array.from({ length: 5 }, (_, i) => `10.10.0.${i + 1}`);
 const seen: string[] = [];
 const peerState = { addresses: [...addresses], fails: false };
@@ -103,7 +104,7 @@ beforeEach(async () => {
   urls = [];
   for (const address of addresses) {
     const config = { address, service: 'mcp-peers.default.svc.cluster.local', port: 3002 };
-    const registry = new SessionRegistry<StreamableHTTPServerTransport>({
+    const registry = new SessionRegistry<HttpSession>({
       idleTtlMs: 60000,
       maxSessions: 20,
     });
@@ -129,53 +130,57 @@ beforeEach(async () => {
       seen.push(address);
       const identity =
         req.headers.authorization === 'Bearer foreign' ? { ...owner, sub: 'foreign' } : owner;
-      const id = req.headers['mcp-session-id'];
-      let lease: ReturnType<typeof registry.acquire>;
-      let transport: StreamableHTTPServerTransport;
-      if (typeof id === 'string') {
-        lease = registry.acquire(id, identity);
-        if (!lease) {
-          res.status(404).json({ error: 'Session not found' });
-          return;
-        }
-        transport = lease.transport;
-      } else {
-        const reservation = registry.reserve()!;
-        transport = new StreamableHTTPServerTransport({
-          enableJsonResponse: true,
-          sessionIdGenerator: () => createReplicaId(config),
-          onsessioninitialized: (id) => {
-            lease = reservation.commit(id, transport!, identity);
-          },
-        });
-        const server = new McpServer({ name: 'replica-fixture', version: '1' });
-        server.registerTool('echo', { inputSchema: {} }, async () => ({
-          content: [{ type: 'text', text: address }],
-        }));
-        server.registerTool('paid-fixture', { inputSchema: {} }, async () => {
-          paidCalls++;
-          return { content: [{ type: 'text', text: 'ok' }] };
-        });
-        server.registerTool('hold', { inputSchema: {} }, async (_args, ctx) => {
-          holdStarted();
-          await new Promise<void>((resolve) =>
-            ctx.signal.addEventListener(
-              'abort',
+      const existingId = req.get('mcp-session-id');
+      const id = existingId ?? createReplicaId(config);
+      const lease = existingId
+        ? registry.acquire(id, identity)
+        : registry.reserve()?.commit(
+            id,
+            new HttpSession(
+              'replica-fixture',
               () => {
-                aborted = true;
-                resolve();
+                const server = new McpServer({ name: 'replica-fixture', version: '1' });
+                server.registerTool('echo', { inputSchema: z.object({}) }, () => ({
+                  content: [{ type: 'text', text: address }],
+                }));
+                server.registerTool('paid-fixture', { inputSchema: z.object({}) }, () => {
+                  paidCalls++;
+                  return { content: [{ type: 'text', text: 'ok' }] };
+                });
+                server.registerTool('hold', { inputSchema: z.object({}) }, async (_args, ctx) => {
+                  holdStarted();
+                  await new Promise<void>((resolve) =>
+                    ctx.mcpReq.signal.addEventListener(
+                      'abort',
+                      () => {
+                        aborted = true;
+                        resolve();
+                      },
+                      { once: true },
+                    ),
+                  );
+                  return { content: [{ type: 'text', text: 'cancelled' }] };
+                });
+                return server;
               },
-              { once: true },
+              () => undefined,
             ),
+            identity,
           );
-          return { content: [{ type: 'text', text: 'cancelled' }] };
-        });
-        await server.connect(transport);
+      if (!lease) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
       }
       try {
-        await transport.handleRequest(req, res, req.body);
+        if (req.method === 'DELETE') {
+          await registry.remove(id, 'closed');
+          res.status(200).end();
+          return;
+        }
+        if (!existingId) res.setHeader('Mcp-Session-Id', id);
+        await lease.transport.handleRequest(req, res, !existingId);
       } finally {
-        lease?.release();
+        lease.release();
       }
     });
     app.put(
@@ -243,6 +248,9 @@ async function initialize(pod = 0) {
 }
 it('preserves compressed MCP bodies when entering a different replica', async () => {
   const id = await initialize();
+  expect((await rpc(3, id, { jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(
+    202,
+  );
   for (const pod of [0, 3]) {
     const response = await fetch(`${urls[pod]}/mcp`, {
       method: 'POST',
@@ -403,7 +411,7 @@ it('routes a bounded single-use upload to its issuing pod and denies concurrent 
       body: 'hello',
     });
   const results = await Promise.all([upload(3), upload(4)]);
-  expect(results.map((r) => r.status).sort()).toEqual([204, 403]);
+  expect(results.map((r) => r.status).sort((a, b) => a - b)).toEqual([204, 403]);
   expect(uploadOwner).toBe(addresses[1]);
   expect(putBytes).toBe('hello');
   expect(putCount).toBe(1);
@@ -433,6 +441,7 @@ it('fails closed for departed owners, discovery failures, foreign destinations a
 });
 it('does not replay a paid request after owner state is lost and supports a new session on a survivor', async () => {
   const id = await initialize();
+  await rpc(4, id, { jsonrpc: '2.0', method: 'notifications/initialized' });
   const call = {
     jsonrpc: '2.0',
     id: 2,
@@ -444,6 +453,7 @@ it('does not replay a paid request after owner state is lost and supports a new 
   expect((await rpc(3, id, call)).status).toBe(404);
   expect(paidCalls).toBe(1);
   const replacement = await initialize(1);
+  await rpc(4, replacement, { jsonrpc: '2.0', method: 'notifications/initialized' });
   expect((await rpc(4, replacement, { jsonrpc: '2.0', id: 3, method: 'tools/list' })).status).toBe(
     200,
   );
@@ -465,14 +475,11 @@ it('keeps legacy IDs local and validates operator discovery configuration', asyn
   ).toThrow();
 });
 
-it('forwards SSE headers immediately and closes the routed stream when the client disconnects', async () => {
+it('preserves the current HTTP session method contract across replicas', async () => {
   const id = await initialize();
   await rpc(1, id, { jsonrpc: '2.0', method: 'notifications/initialized' });
-  const stop = new AbortController();
-  const response = await rpc(4, id, undefined, 'owner', 'GET', {}, stop.signal);
-  expect(response.status).toBe(200);
-  expect(response.headers.get('content-type')).toContain('text/event-stream');
-  stop.abort();
+  const response = await rpc(4, id, undefined, 'owner', 'GET');
+  expect(response.status).toBe(405);
   expect((await rpc(2, id, { jsonrpc: '2.0', id: 7, method: 'tools/list' })).status).toBe(200);
 });
 

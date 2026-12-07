@@ -5,9 +5,9 @@ import { deriveAnnotations, generateTools, operationIdToToolName } from './gener
 
 describe('deriveAnnotations', () => {
   it('treats cost estimation as a read despite its POST method', () => {
-    expect(deriveAnnotations('post', 'generate_estimate-cost').readOnlyHint).toBe(true);
-    expect(deriveAnnotations('post', 'generations_estimate-cost').destructiveHint).toBe(false);
-    expect(deriveAnnotations('post', 'generate_create-generation').idempotentHint).toBe(false);
+    expect(deriveAnnotations('post', 'generations_estimate-cost').readOnlyHint).toBe(true);
+    expect(deriveAnnotations('post', 'generations_estimate').destructiveHint).toBe(false);
+    expect(deriveAnnotations('post', 'generations_create').idempotentHint).toBe(false);
   });
   it('marks reads read-only, deletes destructive, and writes open-world', () => {
     expect(deriveAnnotations('get')).toEqual({
@@ -31,10 +31,8 @@ describe('deriveAnnotations', () => {
 
 describe('operationIdToToolName', () => {
   it('converts controller operation IDs to tool names', () => {
-    expect(operationIdToToolName('GenerateController_createGeneration')).toBe(
-      'generate_create-generation',
-    );
-    expect(operationIdToToolName('AssetsController_getAll')).toBe('assets_get-all');
+    expect(operationIdToToolName('GenerateController_createGeneration')).toBe('generations_create');
+    expect(operationIdToToolName('AssetsController_getAll')).toBe('assets_list');
     expect(operationIdToToolName('ModelsController_getPublic')).toBe('models_get-public');
   });
 
@@ -94,9 +92,9 @@ describe('generateTools', () => {
   it('generates tools from operations', () => {
     const tools = generateTools(operations, mockHttpClient);
     expect(tools).toHaveLength(2);
-    expect(tools[0]?.name).toBe('generate_create-generation');
-    expect(tools[0]?.title).toBe('Generate Create Generation');
-    expect(tools[1]?.name).toBe('generate_get-generation');
+    expect(tools[0]?.name).toBe('generations_create');
+    expect(tools[0]?.title).toBe('Generations Create');
+    expect(tools[1]?.name).toBe('generations_get');
   });
 
   it('uses overrides for known tools', () => {
@@ -166,6 +164,48 @@ describe('generateTools', () => {
       query: { limit: '10' },
       body: undefined,
     });
+  });
+
+  it('serializes array, boolean and object parameters without [object Object]', async () => {
+    const [tool] = generateTools(
+      [
+        {
+          operationId: 'AssetsController_getAll',
+          method: 'get',
+          path: '/v2/assets/{id}',
+          summary: 'Get asset',
+          tags: ['Assets'],
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'types', in: 'query', required: false, schema: { type: 'array' } },
+            { name: 'public', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'filter', in: 'query', required: false, schema: { type: 'object' } },
+          ],
+          isMultipart: false,
+        },
+      ],
+      mockHttpClient,
+    );
+    await tool?.handler({
+      id: 'a/b c',
+      types: ['VIDEO', 'AUDIO'],
+      public: false,
+      filter: { projectId: 'p1' },
+    });
+    expect(mockHttpClient.request).toHaveBeenCalledWith('get', '/v2/assets/a%2Fb%20c', {
+      query: { types: 'VIDEO,AUDIO', public: 'false', filter: '{"projectId":"p1"}' },
+      body: undefined,
+    });
+  });
+
+  it('JSON-encodes an object path parameter and escapes it', async () => {
+    const tools = generateTools(operations, mockHttpClient);
+    await tools[1]?.handler({ id: { key: 'x/y' } });
+    expect(mockHttpClient.request).toHaveBeenCalledWith(
+      'get',
+      `/v2/generate/${encodeURIComponent('{"key":"x/y"}')}`,
+      { query: undefined, body: undefined },
+    );
   });
 
   it('handles allOf composed body schemas', async () => {

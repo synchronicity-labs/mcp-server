@@ -1,7 +1,8 @@
 # CRAFT-5991: token verification
 
-The installed MCP SDK is 1.27.1. Its bearer middleware maps general OAuthError
-subclasses (including TemporarilyUnavailableError) to HTTP 400. The local
+The bearer middleware is the frozen v1 copy in `@modelcontextprotocol/server-legacy/auth`
+(SDK v2). It maps general OAuthError subclasses (including
+TemporarilyUnavailableError) to HTTP 400. The local
 `auth/bearer-auth.ts` adapter translates verification dependency failures and
 otherwise delegates challenges, expiry and scope checks to that SDK middleware.
 Keep this import when integrating shared `http-server.ts` changes.
@@ -25,8 +26,8 @@ fallback; this is not a caching policy.
 Tests cover success/rejection, rate limits/outages, malformed JSON/shapes,
 network failure, missing/expired tokens, scopes, safe Retry-After, pre-cancel,
 disconnect, mocked stalled fetch/body, and native HTTP partial-body timeout.
-Run `npm test -- --no-file-parallelism`, `npm run lint`, `npm run typecheck`,
-`npm run build`, and `git diff --check`. Serial file execution avoids an existing
+Run `pnpm test --no-file-parallelism`, `pnpm run lint`, `pnpm run typecheck`,
+`pnpm run build`, and `git diff --check`. Serial file execution avoids an existing
 upload test's process-wide temporary-directory snapshot race with upload tests
 in other files. No upload implementation is changed.
 
@@ -58,3 +59,22 @@ The PR57 fixture rate-limit findings are fixed with explicit rateLimit middlewar
 before verification, plus a regression proving a rejected request does not verify.
 Existing full-body deadline, cancellation, retryable errors and SDK adapter tests
 remain required on every revised head.
+
+## Caches, revocation and audience (CRAFT-8233)
+
+- **Verified tokens** are cached per pod for at most 15 seconds, or until the token
+  expires if that is sooner (`src/auth/verification-cache.ts`). A successful `/revoke`
+  forgets the revoking client's cached tokens, not every client's. A token revoked
+  elsewhere (Settings › Agents & MCP, or `/revoke` on another pod during a rolling
+  deploy) can still open MCP sessions on a pod for up to 15 seconds. That window is
+  accepted: every tool call sends the token to the API, which refuses a revoked token at
+  once, so during the window a session can list tools but cannot read or change data.
+  A shorter cache is not worth it while the API limits `/v2/oauth/userinfo` per calling
+  address, because every MCP user shares that one allowance.
+- **Registered clients** are cached for 10 minutes, at most 1,000, least recently used
+  dropped first (`createClientCache` in `src/auth/oauth-provider.ts`). A miss reads the
+  client back from the API.
+- **Audience:** the API does not yet issue resource-bound tokens; userinfo reports no
+  `aud`. When it does, a token is accepted only if `aud` names `<issuer>/mcp` or the
+  issuer origin (`audienceMatches` in `src/auth/token-verification.ts`). Tokens without
+  `aud` are accepted, as all tokens are today.

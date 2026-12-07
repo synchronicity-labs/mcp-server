@@ -2,122 +2,17 @@ import { access, mkdtemp, rm } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveClientProfile } from '../client-profile.js';
-import type { HttpClient } from '../http-client.js';
+import { ApiRequestError, type HttpClient } from '../http-client.js';
 import { UploadRuntime } from '../upload-runtime.js';
 import { createAppTools } from './app-tools.js';
+import { modelOptionsSchema } from './model-options.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, mkdtemp: vi.fn(actual.mkdtemp), rm: vi.fn(actual.rm) };
 });
 
-describe('createAppTools — create-lipsync', () => {
-  // Mock the asset pipeline + generation endpoints. /v2/assets returns a fresh
-  // id per call so re-hosted inputs are distinguishable in the generate body.
-  function setup({
-    projects = [{ id: 'project-chatgpt', name: 'ChatGPT generations' }],
-    runtime,
-    clientName = 'chatgpt',
-  }: {
-    clientName?: string;
-    projects?: Array<{ id: string; name: string | null }>;
-    runtime?: UploadRuntime;
-  } = {}) {
-    let assetSeq = 0;
-    const request = vi.fn(
-      async (
-        method: string,
-        path: string,
-        options?: { query?: Record<string, string>; body?: unknown },
-      ) => {
-        if (path === '/v2/assets/upload') {
-          return { uploadUrl: 'https://s3.example/put', url: 'https://cdn.sync.so/stored.bin' };
-        }
-        if (path === '/v2/assets') {
-          assetSeq += 1;
-          return { id: `asset-${assetSeq}` };
-        }
-        if (method === 'get' && path === '/v2/projects') {
-          return { items: projects };
-        }
-        if (method === 'post' && path === '/v2/projects') {
-          const body = options?.body as { name?: string } | undefined;
-          return { id: 'project-created', name: body?.name ?? null };
-        }
-        return { id: 'gen-1', status: 'PENDING' };
-      },
-    );
-    const httpClient: HttpClient = { request };
-    const tools = createAppTools(httpClient, runtime, () => resolveClientProfile(clientName));
-    const uploadTool = tools.find((t) => t.name === 'upload-media');
-    const tool = tools.find((t) => t.name === 'create-lipsync');
-    if (!uploadTool) throw new Error('upload-media tool not found');
-    if (!tool) throw new Error('create-lipsync tool not found');
-    return { tool, uploadTool, request };
-  }
-
-  it.each([
-    true,
-    false,
-    { auto_detect: true },
-    {
-      auto_detect: false,
-      frame_number: 12,
-      coordinates: [150, 75],
-      v3: true,
-      face_image: 'data:image/webp;base64,fixture',
-    },
-  ])('forwards public model settings and speaker selection %j without changing the idempotency key', async (speaker) => {
-    const { tool, request } = setup();
-    const options = {
-      temperature: 0.7,
-      active_speaker_detection: speaker,
-      occlusion_detection_enabled: true,
-      reasoning_enabled: true,
-    };
-    await tool.handler({
-      model: 'lipsync-2-pro',
-      projectId: 'project-1',
-      videoAssetId: 'video-1',
-      audioAssetId: 'audio-1',
-      idempotencyKey: 'settings-action',
-      options,
-    });
-    expect(request).toHaveBeenCalledWith(
-      'post',
-      '/v2/generate',
-      expect.objectContaining({
-        headers: { 'Idempotency-Key': 'settings-action' },
-        body: {
-          model: 'lipsync-2-pro',
-          projectId: 'project-1',
-          input: [
-            { type: 'video', assetId: 'video-1' },
-            { type: 'audio', assetId: 'audio-1' },
-          ],
-          options: {
-            ...options,
-            active_speaker_detection:
-              typeof speaker === 'boolean' ? { auto_detect: speaker } : speaker,
-          },
-        },
-      }),
-    );
-  });
-
-  it.each([
-    { temperature: 1.1 },
-    { reasoning_enabled: 'true' },
-    { output_bucket_name: 'untrusted' },
-    { active_speaker_detection: { coordinates: [1] } },
-  ])('rejects invalid model options before any upstream requests: %j', async (options) => {
-    const { tool, request } = setup();
-    await expect(
-      tool.handler({ videoAssetId: 'video-1', audioAssetId: 'audio-1', options }),
-    ).rejects.toThrow();
-    expect(request).not.toHaveBeenCalled();
-  });
-
+describe('createAppTools — lipsync_create', () => {
   // Default fetch mock: a GET reads the upload bytes, a PUT stores them.
   beforeEach(() => {
     vi.stubGlobal(
@@ -145,6 +40,148 @@ describe('createAppTools — create-lipsync', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  // Mock the asset pipeline + generation endpoints. /v2/assets returns a fresh
+  // id per call so re-hosted inputs are distinguishable in the generate body.
+  function setup({
+    runtime,
+    clientName = 'chatgpt',
+  }: {
+    clientName?: string;
+    runtime?: UploadRuntime;
+  } = {}) {
+    let assetSeq = 0;
+    const request = vi.fn(
+      async (
+        method: string,
+        path: string,
+        options?: { query?: Record<string, string>; body?: unknown },
+      ) => {
+        if (path === '/v2/assets/upload') {
+          return { uploadUrl: 'https://s3.example/put', url: 'https://cdn.sync.so/stored.bin' };
+        }
+        if (path === '/v2/assets') {
+          assetSeq += 1;
+          return { id: `asset-${assetSeq}` };
+        }
+        if (method === 'post' && path === '/v2/projects') {
+          const body = options?.body as { name?: string } | undefined;
+          return { id: 'project-created', name: body?.name ?? null };
+        }
+        return { id: 'gen-1', status: 'PENDING' };
+      },
+    );
+    const httpClient: HttpClient = { request };
+    const tools = createAppTools(httpClient, runtime, () => resolveClientProfile(clientName));
+    const uploadTool = tools.find((t) => t.name === 'assets_upload');
+    const tool = tools.find((t) => t.name === 'lipsync_create');
+    if (!uploadTool) throw new Error('assets_upload tool not found');
+    if (!tool) throw new Error('lipsync_create tool not found');
+    return { tool, uploadTool, request };
+  }
+
+  it.each([
+    true,
+    false,
+    { auto_detect: true },
+    {
+      auto_detect: false,
+      frame_number: 12,
+      coordinates: [150, 75],
+      v3: true,
+      face_image: 'data:image/webp;base64,fixture',
+    },
+  ])(
+    'forwards public model settings and speaker selection %j without changing the idempotency key',
+    async (speaker) => {
+      const { tool, request } = setup();
+      const options = {
+        sync_mode: 'silence',
+        temperature: 0.7,
+        active_speaker_detection: speaker,
+        occlusion_detection_enabled: true,
+        reasoning_enabled: true,
+      };
+      await tool.handler({
+        model: 'lipsync-2-pro',
+        projectId: 'project-1',
+        videoAssetId: 'video-1',
+        audioAssetId: 'audio-1',
+        idempotencyKey: 'settings-action',
+        options,
+      });
+      expect(request).toHaveBeenCalledWith(
+        'post',
+        '/v2/generate',
+        expect.objectContaining({
+          headers: { 'Idempotency-Key': 'settings-action' },
+          body: {
+            model: 'lipsync-2-pro',
+            projectId: 'project-1',
+            input: [
+              { type: 'video', assetId: 'video-1' },
+              { type: 'audio', assetId: 'audio-1' },
+            ],
+            options: {
+              ...options,
+              active_speaker_detection:
+                typeof speaker === 'boolean' ? { auto_detect: speaker } : speaker,
+            },
+          },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    { temperature: 1.1 },
+    { sync_mode: 'unknown-mode' },
+    { reasoning_enabled: 'true' },
+    { output_bucket_name: 'untrusted' },
+    { active_speaker_detection: { coordinates: [1] } },
+  ])('rejects invalid model options before any upstream requests: %j', async (options) => {
+    const { tool, request } = setup();
+    await expect(
+      tool.handler({ videoAssetId: 'video-1', audioAssetId: 'audio-1', options }),
+    ).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  // Codex's cached snapshot listed coordinates as strings (agent report, 12-01).
+  it('reads numeric-string coordinates as numbers', async () => {
+    const { tool, request } = setup();
+    await tool.handler({
+      videoAssetId: 'video-1',
+      audioAssetId: 'audio-1',
+      options: { active_speaker_detection: { frame_number: 3, coordinates: ['640', '360.5'] } },
+    });
+    expect(lastGenerateBody(request)).toMatchObject({
+      options: { active_speaker_detection: { frame_number: 3, coordinates: [640, 360.5] } },
+    });
+  });
+
+  it.each([
+    [['a', 'b'], 'coordinates must be [x, y], two numbers such as [640, 360]'],
+    [[{ x: 1 }, 2], 'coordinates must be [x, y], two numbers such as [640, 360]'],
+  ])('names the failing speaker field for coordinates %j', (coordinates, message) => {
+    const result = modelOptionsSchema.safeParse({
+      active_speaker_detection: { frame_number: 0, coordinates },
+    });
+    expect(result.error?.issues).toEqual([
+      expect.objectContaining({ path: ['active_speaker_detection'], message }),
+    ]);
+  });
+
+  it('names the failing speaker field instead of a bare Invalid input', () => {
+    const issues = (value: unknown) =>
+      modelOptionsSchema
+        .safeParse({ active_speaker_detection: value })
+        .error?.issues.map((issue) => issue.message);
+    expect(issues({ frame_number: 'x', coordinates: [1, 2] })).toEqual([
+      'frame_number: Invalid input: expected number, received string',
+    ]);
+    expect(issues('auto')?.[0]).toMatch(/^expected true, false or an object/);
   });
 
   function lastGenerateBody(request: ReturnType<typeof setup>['request']) {
@@ -185,7 +222,7 @@ describe('createAppTools — create-lipsync', () => {
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
-  it('declares upload-media as a file-param asset staging tool', () => {
+  it('declares assets_upload as a file-param asset staging tool', () => {
     const { uploadTool } = setup();
     expect(uploadTool.title).toBe('Upload media');
     expect(uploadTool.meta?.['openai/fileParams']).toEqual(['file']);
@@ -229,49 +266,209 @@ describe('createAppTools — create-lipsync', () => {
   });
 
   it.each([
-    false,
-    true,
-  ])('preserves the primary upload outcome when cleanup fails (upload fails: %s)', async (uploadFails) => {
-    const runtime = new UploadRuntime();
-    const { uploadTool, request } = setup({ runtime });
-    const primaryError = new Error('asset registration failed');
-    if (uploadFails) {
-      request.mockResolvedValueOnce({
-        uploadUrl: 'https://s3.example/put',
-        url: 'https://cdn.sync.so/stored.bin',
+    ['application/octet-stream', 'image/jpeg', 'image/jpeg'],
+    ['image/webp; charset=binary', undefined, 'image/webp'],
+    ['application/octet-stream', undefined, 'image/png'],
+  ])(
+    'registers a %s download declared as %s with storage as %s',
+    async (header, declared, stored) => {
+      vi.mocked(fetch).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: (name: string) => (name === 'content-length' ? '8' : header) },
+        body: Readable.toWeb(Readable.from([new Uint8Array(8)])),
+      } as unknown as Response);
+      const { uploadTool, request } = setup();
+      await uploadTool.handler({
+        mediaType: 'image',
+        file: chatGptFile('https://files.oai/face', declared ? { mime_type: declared } : {}),
       });
-      request.mockRejectedValueOnce(primaryError);
-    }
-    const remove = vi.mocked(rm);
-    remove.mockClear();
-    remove.mockRejectedValueOnce(new Error('sensitive cleanup path must not be logged'));
-    try {
-      const result = uploadTool.handler({
-        mediaType: 'video',
-        file: chatGptFile('https://files.oai/video.mp4'),
+      expect(request).toHaveBeenCalledWith('post', '/v2/assets/upload', {
+        body: { fileName: 'chatgpt-upload-image', contentType: stored, size: 8 },
+        signal: expect.any(Object),
       });
-      if (uploadFails) {
-        await expect(result).rejects.toBe(primaryError);
-      } else {
-        await expect(result).resolves.toMatchObject({ assetId: 'asset-1' });
-      }
-      expect(remove).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
-        recursive: true,
-        force: true,
-      });
-      expect(runtime.snapshot()).toMatchObject({
-        active: 0,
-        completed: uploadFails ? 0 : 1,
-        failed: uploadFails ? 1 : 0,
-        cleanupFailures: 1,
-      });
-    } finally {
-      const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-      for (const [path, options] of remove.mock.calls) await actual.rm(path, options);
-      remove.mockReset();
-      remove.mockImplementation(actual.rm);
-    }
+    },
+  );
+
+  it('answers an identical request with the generation that is still running', async () => {
+    const { tool, request } = setup();
+    const args = (call: number) => ({
+      image: chatGptFile(`https://files.oai/fox-${call}.png`, { mime_type: 'image/png' }),
+      script: 'Hi there.',
+      voiceId: 'voice-1',
+      idempotencyKey: `attempt-${call}`,
+    });
+    // ChatGPT re-sends the same file under a fresh download URL on every call.
+    const sameFile = (call: number) => ({
+      ...args(call),
+      image: { ...args(call).image, file_id: 'file-fox' },
+    });
+    await tool.handler(sameFile(1));
+    request.mockResolvedValueOnce({ id: 'gen-1', status: 'PROCESSING' });
+    await expect(tool.handler(sameFile(2))).resolves.toEqual({ id: 'gen-1', status: 'PROCESSING' });
+    expect(request.mock.calls.filter(([, path]) => path === '/v2/generate')).toHaveLength(1);
+    expect(request.mock.calls.filter(([, path]) => path === '/v2/assets/upload')).toHaveLength(1);
+
+    // Once it finishes, the same request is a new generation.
+    request.mockResolvedValueOnce({ id: 'gen-1', status: 'COMPLETED' });
+    await tool.handler(sameFile(3));
+    expect(request.mock.calls.filter(([, path]) => path === '/v2/generate')).toHaveLength(2);
   });
+
+  const scriptOnImage = { imageAssetId: 'image-1', script: 'Hi there.', voiceId: 'voice-1' };
+  const posts = (request: ReturnType<typeof setup>['request']) =>
+    request.mock.calls.filter(([method, path]) => method === 'post' && path === '/v2/generate');
+
+  it('submits overlapping identical calls once and gives both the generation', async () => {
+    const { tool, request } = setup();
+    const answer = request.getMockImplementation()!;
+    let release!: () => void;
+    const accepted = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    request.mockImplementation(async (method, path, options) => {
+      if (method === 'post' && path === '/v2/generate') await accepted;
+      return answer(method, path, options);
+    });
+    const calls = [tool.handler(scriptOnImage), tool.handler(scriptOnImage)];
+    release();
+    await expect(Promise.all(calls)).resolves.toEqual([
+      { id: 'gen-1', status: 'PENDING' },
+      { id: 'gen-1', status: 'PENDING' },
+    ]);
+    expect(posts(request)).toHaveLength(1);
+  });
+
+  it('submits again once the identical generation finished without lip-syncing a frame', async () => {
+    const { tool, request } = setup();
+    await tool.handler(scriptOnImage);
+    request.mockResolvedValueOnce({ id: 'gen-1', status: 'NO_OP' });
+    await tool.handler(scriptOnImage);
+    expect(posts(request)).toHaveLength(2);
+  });
+
+  it('gives a waiting identical call the first attempt failure without submitting again', async () => {
+    const { tool, request } = setup();
+    const answer = request.getMockImplementation()!;
+    let fail!: (error: Error) => void;
+    const outcome = new Promise<never>((_, reject) => {
+      fail = reject;
+    });
+    request.mockImplementation(async (method, path, options) =>
+      method === 'post' && path === '/v2/generate' ? outcome : answer(method, path, options),
+    );
+    const calls = [tool.handler(scriptOnImage), tool.handler(scriptOnImage)];
+    fail(new ApiRequestError('outcome unknown', 503, 'IDEMPOTENCY_OUTCOME_UNKNOWN'));
+    for (const call of calls) await expect(call).rejects.toThrow('outcome unknown');
+    expect(posts(request)).toHaveLength(1);
+  });
+
+  it('reports a failed status read instead of submitting again', async () => {
+    const { tool, request } = setup();
+    await tool.handler(scriptOnImage);
+    request.mockRejectedValueOnce(new ApiRequestError('unavailable', 503));
+    await expect(tool.handler(scriptOnImage)).rejects.toThrow('unavailable');
+    expect(posts(request)).toHaveLength(1);
+
+    // A generation that no longer exists frees the request.
+    request.mockRejectedValueOnce(new ApiRequestError('not found', 404));
+    await tool.handler(scriptOnImage);
+    expect(posts(request)).toHaveLength(2);
+  });
+
+  it('treats a different asset behind an empty URL as a different request', async () => {
+    const { tool, request } = setup();
+    for (const videoAssetId of ['video-1', 'video-2'])
+      await tool.handler({ videoUrl: '', videoAssetId, audioAssetId: 'audio-1' });
+    expect(posts(request).map(([, , options]) => options?.body)).toEqual([
+      expect.objectContaining({
+        input: [{ type: 'video', assetId: 'video-1' }, expect.anything()],
+      }),
+      expect.objectContaining({
+        input: [{ type: 'video', assetId: 'video-2' }, expect.anything()],
+      }),
+    ]);
+  });
+
+  it('drops reasoning for models without it and speaker detection for a still image', async () => {
+    const { tool, request } = setup();
+    await tool.handler({
+      imageAssetId: 'image-1',
+      script: 'Hi there.',
+      voiceId: 'voice-1',
+      options: {
+        sync_mode: 'cut_off',
+        reasoning_enabled: true,
+        active_speaker_detection: { auto_detect: true },
+      },
+    });
+    expect(lastGenerateBody(request)).toMatchObject({
+      model: 'sync-3',
+      options: { sync_mode: 'cut_off' },
+    });
+    expect(lastGenerateBody(request)).not.toHaveProperty('options.reasoning_enabled');
+    expect(lastGenerateBody(request)).not.toHaveProperty('options.active_speaker_detection');
+  });
+
+  it('sends the face picked on a still image, so only that face moves', async () => {
+    const { tool, request } = setup();
+    const pick = { auto_detect: false, frame_number: 0, coordinates: [380, 240] };
+    await tool.handler({
+      imageAssetId: 'image-1',
+      script: 'Hi there.',
+      voiceId: 'voice-1',
+      options: { active_speaker_detection: pick },
+    });
+    expect(lastGenerateBody(request)).toMatchObject({
+      model: 'sync-3',
+      options: { active_speaker_detection: pick },
+    });
+  });
+
+  it.each([false, true])(
+    'preserves the primary upload outcome when cleanup fails (upload fails: %s)',
+    async (uploadFails) => {
+      const runtime = new UploadRuntime();
+      const { uploadTool, request } = setup({ runtime });
+      const primaryError = new Error('asset registration failed');
+      if (uploadFails) {
+        request.mockResolvedValueOnce({
+          uploadUrl: 'https://s3.example/put',
+          url: 'https://cdn.sync.so/stored.bin',
+        });
+        request.mockRejectedValueOnce(primaryError);
+      }
+      const remove = vi.mocked(rm);
+      remove.mockClear();
+      remove.mockRejectedValueOnce(new Error('sensitive cleanup path must not be logged'));
+      try {
+        const result = uploadTool.handler({
+          mediaType: 'video',
+          file: chatGptFile('https://files.oai/video.mp4'),
+        });
+        if (uploadFails) {
+          await expect(result).rejects.toBe(primaryError);
+        } else {
+          await expect(result).resolves.toMatchObject({ assetId: 'asset-1' });
+        }
+        expect(remove).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+          recursive: true,
+          force: true,
+        });
+        expect(runtime.snapshot()).toMatchObject({
+          active: 0,
+          completed: uploadFails ? 0 : 1,
+          failed: uploadFails ? 1 : 0,
+          cleanupFailures: 1,
+        });
+      } finally {
+        const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+        for (const [path, options] of remove.mock.calls) await actual.rm(path, options);
+        remove.mockReset();
+        remove.mockImplementation(actual.rm);
+      }
+    },
+  );
 
   it('streams a large upload without buffering it through arrayBuffer', async () => {
     const chunk = new Uint8Array(1024 * 1024);
@@ -440,36 +637,37 @@ describe('createAppTools — create-lipsync', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it.each([
-    'gzip',
-    'x-gzip',
-    'gzip, br',
-  ])('accepts decoded %s content whose encoded Content-Length differs', async (contentEncoding: string) => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (_url: string, init?: { method?: string; body?: AsyncIterable<Uint8Array> }) => {
-        if (init?.method === 'PUT') {
-          if (init.body) for await (const _chunk of init.body) void _chunk;
-          return new Response(null, { status: 200 });
-        }
-        return new Response(new Uint8Array(100), {
-          headers: { 'content-encoding': contentEncoding, 'content-length': '24' },
-        });
-      }),
-    );
-    const { uploadTool, request } = setup();
+  it.each(['gzip', 'x-gzip', 'gzip, br'])(
+    'accepts decoded %s content whose encoded Content-Length differs',
+    async (contentEncoding: string) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async (_url: string, init?: { method?: string; body?: AsyncIterable<Uint8Array> }) => {
+            if (init?.method === 'PUT') {
+              if (init.body) for await (const _chunk of init.body) void _chunk;
+              return new Response(null, { status: 200 });
+            }
+            return new Response(new Uint8Array(100), {
+              headers: { 'content-encoding': contentEncoding, 'content-length': '24' },
+            });
+          },
+        ),
+      );
+      const { uploadTool, request } = setup();
 
-    await expect(
-      uploadTool.handler({
-        mediaType: 'image',
-        file: chatGptFile('https://files.oai/compressed.png'),
-      }),
-    ).resolves.toMatchObject({ assetId: 'asset-1' });
-    expect(request).toHaveBeenCalledWith('post', '/v2/assets/upload', {
-      body: expect.objectContaining({ size: 100 }),
-      signal: expect.any(Object),
-    });
-  });
+      await expect(
+        uploadTool.handler({
+          mediaType: 'image',
+          file: chatGptFile('https://files.oai/compressed.png'),
+        }),
+      ).resolves.toMatchObject({ assetId: 'asset-1' });
+      expect(request).toHaveBeenCalledWith('post', '/v2/assets/upload', {
+        body: expect.objectContaining({ size: 100 }),
+        signal: expect.any(Object),
+      });
+    },
+  );
 
   it('disposes an early rejected storage response before releasing capacity', async () => {
     let responseCancelled = false;
@@ -534,7 +732,7 @@ describe('createAppTools — create-lipsync', () => {
     }
   });
 
-  it('rejects a URL string passed to upload-media file with a clear message', async () => {
+  it('rejects a URL string passed to assets_upload file with a clear message', async () => {
     const { uploadTool, request } = setup();
 
     await expect(
@@ -559,7 +757,7 @@ describe('createAppTools — create-lipsync', () => {
           { type: 'video', url: 'https://x/v.mp4' },
           { type: 'audio', url: 'https://x/a.wav' },
         ],
-        projectId: 'project-chatgpt',
+        projectId: 'project-created',
       },
     });
   });
@@ -608,95 +806,15 @@ describe('createAppTools — create-lipsync', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it('reuses the default ChatGPT project when it already exists', async () => {
-    const { tool, request } = setup();
+  it.each([
+    ['chatgpt', 'ChatGPT generations'],
+    ['claude-ai', 'Claude generations'],
+  ])('creates a new project with the %s default name', async (clientName, name) => {
+    const { tool, request } = setup({ clientName });
     await tool.handler({ videoUrl: 'https://x/v.mp4', audioUrl: 'https://x/a.wav' });
-
-    expect(request).toHaveBeenCalledWith('get', '/v2/projects', {
-      query: {
-        searchQuery: 'ChatGPT generations',
-        sortBy: 'name',
-        limit: '100',
-      },
-    });
-    expect(
-      request.mock.calls.some(([method, path]) => method === 'post' && path === '/v2/projects'),
-    ).toBe(false);
-    expect(lastGenerateBody(request).projectId).toBe('project-chatgpt');
-  });
-
-  it('creates the default ChatGPT project when it does not exist', async () => {
-    const { tool, request } = setup({ projects: [] });
-    await tool.handler({ videoUrl: 'https://x/v.mp4', audioUrl: 'https://x/a.wav' });
-
     expect(request).toHaveBeenCalledWith('post', '/v2/projects', {
-      body: { name: 'ChatGPT generations' },
-    });
-    expect(lastGenerateBody(request).projectId).toBe('project-created');
-  });
-
-  it('uses a Claude-specific default project for Claude clients', async () => {
-    const { tool, request } = setup({
-      clientName: 'claude-ai',
-      projects: [{ id: 'project-claude', name: 'Claude generations' }],
-    });
-
-    await tool.handler({ videoUrl: 'https://x/v.mp4', audioUrl: 'https://x/a.wav' });
-
-    expect(request).toHaveBeenCalledWith('get', '/v2/projects', {
-      query: {
-        searchQuery: 'Claude generations',
-        sortBy: 'name',
-        limit: '100',
-      },
-    });
-    expect(lastGenerateBody(request).projectId).toBe('project-claude');
-  });
-
-  it('uses a Claude-specific default project for Claude stdio clients', async () => {
-    const { tool, request } = setup({
-      clientName: 'claude-ai',
-      projects: [{ id: 'project-claude', name: 'Claude generations' }],
-    });
-
-    await tool.handler({ videoUrl: 'https://x/v.mp4', audioUrl: 'https://x/a.wav' });
-
-    expect(request).toHaveBeenCalledWith('get', '/v2/projects', {
-      query: {
-        searchQuery: 'Claude generations',
-        sortBy: 'name',
-        limit: '100',
-      },
-    });
-    expect(lastGenerateBody(request).projectId).toBe('project-claude');
-  });
-
-  it('reuses a user-requested project name instead of the ChatGPT default', async () => {
-    const { tool, request } = setup({
-      projects: [{ id: 'project-campaign', name: 'Campaign launch' }],
-    });
-    await tool.handler({
-      videoUrl: 'https://x/v.mp4',
-      audioUrl: 'https://x/a.wav',
-      projectName: 'Campaign launch',
-    });
-
-    expect(request).toHaveBeenCalledWith('get', '/v2/projects', {
-      query: { searchQuery: 'Campaign launch', sortBy: 'name', limit: '100' },
-    });
-    expect(lastGenerateBody(request).projectId).toBe('project-campaign');
-  });
-
-  it('creates a user-requested project name when it does not exist', async () => {
-    const { tool, request } = setup({ projects: [] });
-    await tool.handler({
-      videoUrl: 'https://x/v.mp4',
-      audioUrl: 'https://x/a.wav',
-      projectName: 'Campaign launch',
-    });
-
-    expect(request).toHaveBeenCalledWith('post', '/v2/projects', {
-      body: { name: 'Campaign launch' },
+      signal: undefined,
+      body: { name, defaultWorkflow: 'lipsync' },
     });
     expect(lastGenerateBody(request).projectId).toBe('project-created');
   });
@@ -742,7 +860,7 @@ describe('createAppTools — create-lipsync', () => {
             },
           },
         ],
-        projectId: 'project-chatgpt',
+        projectId: 'project-created',
       },
     });
   });
@@ -770,7 +888,7 @@ describe('createAppTools — create-lipsync', () => {
             },
           },
         ],
-        projectId: 'project-chatgpt',
+        projectId: 'project-created',
       },
     });
   });
