@@ -1,4 +1,5 @@
-FROM node:26-trixie-slim AS build
+# Pinned by digest so a retagged image cannot change a build; Dependabot proposes new digests.
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 # git fetches the pinned skills commit for package:skills; only this stage has it.
@@ -20,7 +21,7 @@ RUN pnpm run package:chatgpt
 RUN pnpm run package:skills
 
 # Production dependencies only, installed apart from the build's dev tooling.
-FROM node:26-trixie-slim AS prod-deps
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS prod-deps
 WORKDIR /app
 # Node 26 images no longer ship Corepack, so install the pnpm version pinned in
 # package.json with the bundled npm.
@@ -29,7 +30,7 @@ RUN npm install -g --no-fund --no-audit \
   "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '').split('+')[0]")"
 RUN pnpm install --frozen-lockfile --prod --ignore-scripts
 
-FROM node:26-trixie-slim
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 # Apply Debian security updates on top of the base image (notably openssl
@@ -60,6 +61,10 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # Select the approved UI with the image, independent of stale legacy directory settings.
 ENV SYNC_CHATGPT_APP_RELEASES=/app/chatgpt-dist/releases.json
 ENV NODE_ENV=production
+
+# The base image's unprivileged user. The app files stay root-owned and read-only to it;
+# it writes only to /tmp and its own home.
+USER node
 
 EXPOSE 3002
 CMD ["node", "--expose-gc", "dist/cli.js", "--transport", "http", "--port", "3002"]
