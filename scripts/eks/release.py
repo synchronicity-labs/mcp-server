@@ -135,7 +135,12 @@ def render(app, manifest_root):
         name, digest = image.split('@', 1)
         customization['images'] = [{'name': 'MCP_IMAGE', 'newName': name, 'digest': digest}]
         (directory / 'kustomization.yaml').write_text(yaml.safe_dump(customization))
-        return run('kubectl', 'kustomize', str(directory))
+        rendered = run('kubectl', 'kustomize', str(directory))
+        resources = [resource for resource in yaml.safe_load_all(rendered) if resource]
+        require(resources and all(resource.get('metadata', {}).get('namespace') == NAMESPACE
+                                  for resource in resources),
+                'Selected MCP manifests must deploy in the sync-api namespace')
+        return rendered
 
 
 def validate_environment(environment):

@@ -155,7 +155,7 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app('production', acceptance=record)
 
-    def test_refuses_public_host_wrong_environment_and_mutable_image(self):
+    def test_refuses_public_host_wrong_environment_and_non_digest_image(self):
         for host in ['mcp.sync.so', 'mcp.prod.sync-internal.com', 'bad.dev.sync-internal.com.evil.test']:
             with self.assertRaises(ValueError):
                 release.application('dev', SOURCE, DIGEST, REVISION, 'https://example.com', host=host)
@@ -230,6 +230,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(deployment['spec']['replicas'], 3)
             with self.assertRaisesRegex(ValueError, 'Delivery configuration changed'):
                 release.validate_acceptance(acceptance(), SOURCE, DIGEST, selected)
+            dev_overlay = selected / 'infra/k8s/overlays/dev/kustomization.yaml'
+            dev_overlay.write_text(dev_overlay.read_text().replace('namespace: sync-api', 'namespace: sync-mcp'))
+            with self.assertRaisesRegex(ValueError, 'must deploy in the sync-api namespace'):
+                release.render(app(), selected)
 
     def test_deployment_prunes_retired_resources_and_writes_receipt(self):
         previous = app()

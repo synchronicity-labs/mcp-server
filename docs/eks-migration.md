@@ -55,7 +55,7 @@ python3 -m venv .cache/eks-python
    the receipt from the successful main-branch image run and checks that ECR
    still maps the recorded tag to that digest. The current main workflow verifies
    and renders the selected manifest, including when an operator selects an
-   older reviewed manifest SHA. Verify the exact pod image, TLS, readiness,
+   older reviewed manifest SHA that targets `sync-api`. Verify the exact pod image, TLS, readiness,
    configuration, upstream API and monitoring. Use an authenticated private
    ChatGPT connector at the dev host. Dev uses `dev-api.sync.so`.
 4. Exercise login, token refresh, tool calls, uploads, and two-user isolation
