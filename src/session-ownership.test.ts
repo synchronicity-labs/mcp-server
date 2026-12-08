@@ -6,6 +6,7 @@ import express from 'express';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { startHttpServer } from './http-server.js';
+import { HttpSession } from './http-session.js';
 import { asyncRequestListener } from './test-fixtures/request-listener.js';
 
 const heap = vi.hoisted(() => ({ used_heap_size: 20, heap_size_limit: 100 }));
@@ -384,6 +385,64 @@ it('does not allocate sessions for invalid initialization or unsolicited streams
   await response.text();
   expect((await stats()).sessions.inFlight).toBe(0);
   await (await request(id, 'owner', 'DELETE')).text();
+});
+
+it('removes a session whose client disconnects before its initialize response', async () => {
+  const active = async () => {
+    const response = await fetch(new URL('/status', url), {
+      headers: { Authorization: 'Bearer operator-status-token' },
+    });
+    return z.object({ sessions: z.object({ active: z.number() }) }).parse(await response.json())
+      .sessions.active;
+  };
+  const before = await active();
+  // The client goes away while the session answers; no response is ever written.
+  const handle = vi
+    .spyOn(HttpSession.prototype, 'handleRequest')
+    .mockImplementationOnce(async (_req, res) => {
+      res.destroy();
+    });
+  try {
+    await expect(
+      request(undefined, 'owner', 'POST', {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'fixture', version: '1' },
+        },
+      }),
+    ).rejects.toThrow();
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledOnce());
+    await vi.waitFor(async () => expect(await active()).toBe(before));
+  } finally {
+    handle.mockRestore();
+  }
+});
+
+it('reads the favicon from sync.so once for repeated requests', async () => {
+  const nativeFetch = globalThis.fetch;
+  const reads = vi.fn();
+  const upstreamFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const target = input instanceof Request ? input.url : input.toString();
+    if (target !== 'https://sync.so/favicon.ico') return nativeFetch(input, init);
+    reads();
+    return new Response(new Uint8Array([1, 2, 3]), {
+      headers: { 'Content-Type': 'image/x-icon' },
+    });
+  });
+  try {
+    for (let index = 0; index < 3; index++) {
+      const response = await nativeFetch(new URL('/favicon.ico', url));
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from([1, 2, 3]));
+    }
+    expect(reads).toHaveBeenCalledOnce();
+  } finally {
+    upstreamFetch.mockRestore();
+  }
 });
 
 it('bounds concurrent request graphs without aborting work already admitted', async () => {

@@ -22,6 +22,8 @@ jobs:
   # concurrency group would keep only one pending run, and a later merge would
   # cancel a queued run for an earlier version that was never published.
   version:
+    # Started by hand from another branch, this would publish unreviewed code.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -34,6 +36,8 @@ jobs:
         run: echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
 
   publish:
+    # Started by hand from another branch, this would publish unreviewed code.
+    if: github.ref == 'refs/heads/main'
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 15

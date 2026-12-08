@@ -1,9 +1,11 @@
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
+import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
 import type { HttpClient } from '../http-client.js';
 import type { UploadRuntime } from '../upload-runtime.js';
@@ -26,6 +28,24 @@ export const ASSET_TYPE_BY_KIND: Record<MediaKind, 'VIDEO' | 'IMAGE' | 'AUDIO'> 
   image: 'IMAGE',
   audio: 'AUDIO',
 };
+
+const major = (version: string | undefined) => version?.split('.')[0];
+const UNDICI_MAJOR = major(
+  (createRequire(import.meta.url)('undici/package.json') as { version: string }).version,
+);
+
+/**
+ * The fetch that accepts this package's undici dispatcher. Node's built-in fetch does when
+ * it bundles the same undici major (Node 26); Node 22 and 24 bundle older ones that reject
+ * it, so they use undici's own fetch.
+ */
+function sourceFetch(): (
+  input: string,
+  init: RequestInit & { dispatcher: ReturnType<typeof createUploadSourceDispatcher> },
+) => Promise<Response> {
+  if (major(process.versions.undici) === UNDICI_MAJOR) return fetch;
+  return async (input, init) => (await undiciFetch(input, init)) as unknown as Response;
+}
 
 const DEFAULT_CONTENT_TYPE: Record<MediaKind, string> = {
   video: 'video/mp4',
@@ -128,7 +148,7 @@ async function rehostUpload(
   try {
     // 1. Download the source through the public-destination guard.
     try {
-      download = await fetch(src, { signal, dispatcher, redirect: 'error' });
+      download = await sourceFetch()(src, { signal, dispatcher, redirect: 'error' });
     } catch (err) {
       if (signal.aborted) throw signal.reason;
       throw new Error(`Could not reach the uploaded ${kind} at ${hostOf(src)}: ${reason(err)}.`, {
