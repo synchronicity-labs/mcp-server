@@ -12,6 +12,9 @@ on:
       image_digest:
         description: Immutable multi-platform sha256 digest
         required: true
+      build_run_id:
+        description: Successful MCP EKS image workflow run ID
+        required: true
       manifest_sha:
         description: Reviewed manifest commit on main
         required: true
@@ -32,6 +35,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       IMAGE_DIGEST: ${{ inputs.image_digest }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha }}
       EKS_ENVIRONMENT: ${{ inputs.environment }}
       DEV_HOST: ${{ vars.EKS_TEST_HOSTNAME }}
@@ -44,14 +48,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Select reviewed manifests
         run: |
           [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git merge-base --is-ancestor "$MANIFEST_SHA" origin/main
-          git checkout --detach "$MANIFEST_SHA"
+          git merge-base --is-ancestor "$MANIFEST_SHA" "$GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/mcp-manifests" "$MANIFEST_SHA"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
@@ -97,6 +101,7 @@ jobs:
           fi
           python scripts/eks/release.py deploy --environment "$EKS_ENVIRONMENT" \
             --source "$SOURCE_SHA" --digest "$IMAGE_DIGEST" --revision "$MANIFEST_SHA" \
+            --build-run "$BUILD_RUN_ID" --manifest-root "$RUNNER_TEMP/mcp-manifests" \
             --readiness "$READINESS" --output "$RUNNER_TEMP/mcp-release" "${edge[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -56,35 +56,36 @@ jobs:
       - name: Require Product AWS account
         run: test "$(aws sts get-caller-identity --query Account --output text)" = 428519446578
       - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
-      - name: Require immutable registry
-        run: |
-          aws ecr describe-repositories --repository-names sync-product/mcp-server \
-            --query 'repositories[0].imageTagMutability' --output text | grep -x IMMUTABLE
       - name: Build and inspect final runtime
+        shell: bash
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          # Retry a partially completed multi-architecture run without overwriting tags.
-          aws ecr batch-get-image --repository-name sync-product/mcp-server \
-            --image-ids "imageTag=sha-$SOURCE_SHA-$ARCH" > "$RUNNER_TEMP/existing.json"
-          if jq -e '.images | length == 1' "$RUNNER_TEMP/existing.json" >/dev/null; then
-            docker pull "$IMAGE:sha-$SOURCE_SHA-$ARCH"
-            test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE:sha-$SOURCE_SHA-$ARCH")" = "$SOURCE_SHA"
-            publish=false
-          else
-            jq -e '.failures | length == 1 and .[0].failureCode == "ImageNotFound"' "$RUNNER_TEMP/existing.json"
-            printf '%s\n' "$SOURCE_SHA" > .revision
-            docker build --label "org.opencontainers.image.revision=$SOURCE_SHA" -t "$IMAGE:sha-$SOURCE_SHA-$ARCH" .
-            publish=true
-          fi
+          # Isolate each run attempt. Only this job's verified image may enter the index.
+          tag="sha-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          ref="$IMAGE:$tag"
+          printf '%s\n' "$SOURCE_SHA" > .revision
+          docker build --label "org.opencontainers.image.revision=$SOURCE_SHA" -t "$ref" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$ref")" = "$ARCH"
           docker run --rm -i --network none --read-only --user 1000:1000 --tmpfs /tmp \
             --cap-drop ALL --security-opt no-new-privileges --entrypoint node \
-            "$IMAGE:sha-$SOURCE_SHA-$ARCH" --input-type=module - /app/chatgpt-dist --require-image-config \
+            "$ref" --input-type=module - /app/chatgpt-dist --require-image-config \
             < scripts/verify-chatgpt-package.mjs
           test "$(docker run --rm --network none --read-only --user 1000:1000 --tmpfs /tmp \
-            --entrypoint node "$IMAGE:sha-$SOURCE_SHA-$ARCH" -e \
+            --entrypoint node "$ref" -e \
             'const fs = require("node:fs"); fs.accessSync("scripts/run-with-doppler.mjs"); fs.accessSync("dist/replica-routing.js"); console.log(fs.readFileSync(".revision", "utf8").trim())')" = "$SOURCE_SHA"
-          if [ "$publish" = true ]; then docker push "$IMAGE:sha-$SOURCE_SHA-$ARCH"; fi
+          docker push "$ref" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          remote_digest=$(aws ecr describe-images --repository-name "${IMAGE#*/}" \
+            --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          test "$remote_digest" = "$digest"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/$ARCH.digest"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcp-eks-runtime-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.digest
+          if-no-files-found: error
   publish:
     needs: build
     environment: eks-dev
@@ -102,15 +103,33 @@ jobs:
         run: test "$(aws sts get-caller-identity --query Account --output text)" = 428519446578
       - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: mcp-eks-runtime-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/mcp-runtime
+          merge-multiple: true
       - name: Publish index and receipt
+        shell: bash
         run: |
-          docker buildx imagetools create -t "$IMAGE:sha-$SOURCE_SHA" \
-            "$IMAGE:sha-$SOURCE_SHA-amd64" "$IMAGE:sha-$SOURCE_SHA-arm64"
-          digest=$(aws ecr describe-images --repository-name sync-product/mcp-server \
-            --image-ids "imageTag=sha-$SOURCE_SHA" --query 'imageDetails[0].imageDigest' --output text)
-          jq -n --arg source "$SOURCE_SHA" --arg image "$IMAGE@$digest" \
-            '{source_sha:$source,image:$image}' > image-receipt.json
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          amd64=$(cat "$RUNNER_TEMP/mcp-runtime/amd64.digest")
+          arm64=$(cat "$RUNNER_TEMP/mcp-runtime/arm64.digest")
+          [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ && "$amd64" != "$arm64" ]]
+          tag="sha-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" \
+            -t "$IMAGE:$tag" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/index.json")
+          remote_digest=$(aws ecr describe-images --repository-name "${IMAGE#*/}" \
+            --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          test "$remote_digest" = "$digest"
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" |
+            jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+              [.manifests[] | {os: .platform.os, arch: .platform.architecture, digest}] | sort_by(.arch) ==
+              [{os: "linux", arch: "amd64", digest: $amd64}, {os: "linux", arch: "arm64", digest: $arm64}]'
+          jq -n --arg source "$SOURCE_SHA" --arg image "$IMAGE@$digest" --arg tag "$tag" \
+            '{source_sha:$source,image:$image,image_tag:$tag}' > image-receipt.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: mcp-eks-image-${{ inputs.source_sha }}
+          name: mcp-eks-image-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: image-receipt.json
+          if-no-files-found: error

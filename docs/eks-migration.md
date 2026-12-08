@@ -24,7 +24,7 @@ public origin until cross-region recovery has its own acceptance.
 | Component | Required configuration |
 | --- | --- |
 | Namespace | Confirm the existing `sync-api` namespace in each target. Argo owns only the MCP workload and its resources in that namespace, including its Services and non-privileged service account. Verify pod-to-pod TCP 3002 and cluster DNS for the internal headless peer Service. |
-| Image delivery | Use the immutable ECR repository `428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server`. Verify node pull access and use the existing scoped GitHub OIDC process for image publication and delivery verification. |
+| Image delivery | Use the ECR repository `428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server`. Verify node pull access and use the existing scoped GitHub OIDC process for publication and delivery verification. Builds publish a unique tag per run attempt and deployments use the verified image digest. |
 | GitHub environments | Configure `eks-dev` and `eks-production` to accept only `main` and require reviewers. Prevent self-review for production. Set `EKS_PUBLISH_ROLE_ARN` for the dev/image workflow and `EKS_READ_ROLE_ARN` for deployment. The read role needs ECR reads and production target group discovery. Bind the OIDC trust to this repo and environment. |
 | Argo | Use the private `argocd.ops.sync-internal.com` endpoint through the existing CI Tailscale identity (`TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`, `tag:ci`). Verify the endpoint is reachable from the protected workflow. Use the existing scoped deployment credential mechanism for `ARGOCD_AUTH_TOKEN` and limit it to the MCP applications, intended destinations and repository. |
 | Dev networking | Set `EKS_TEST_HOSTNAME` to the approved dev host under `dev.sync-internal.com`. The dev Ingress uses the ALB controller and ExternalDNS. |
@@ -45,11 +45,17 @@ python3 -m venv .cache/eks-python
 
 1. Merge the reviewed PR. The existing Porter release workflow still runs on
    merge to `main`. EKS workflows run only when dispatched from `main`.
-2. Run **MCP EKS image** for the full source SHA. Save the immutable index digest
-   and image receipt. The build uses native amd64 and arm64 and checks the final
-   image's packaged UI, Doppler launcher and revision.
+2. Run **MCP EKS image** for the full source SHA. Save the successful workflow
+   run ID, immutable index digest and image receipt. The build uses native amd64
+   and arm64, checks the packaged UI, Doppler launcher and revision, and combines
+   the verified architecture digests. To retry a partial build, rerun all jobs
+   so both architecture results come from the same attempt.
 3. Run **MCP EKS deployment** with environment `dev`, the accepted source and digest,
-   and the reviewed manifest SHA. Verify the exact pod image, TLS, readiness,
+   the image build run ID, and the reviewed manifest SHA. Deployment verifies
+   the receipt from the successful main-branch image run and checks that ECR
+   still maps the recorded tag to that digest. The current main workflow verifies
+   and renders the selected manifest, including when an operator selects an
+   older reviewed manifest SHA that targets `sync-api`. Verify the exact pod image, TLS, readiness,
    configuration, upstream API and monitoring. Use an authenticated private
    ChatGPT connector at the dev host. Dev uses `dev-api.sync.so`.
 4. Exercise login, token refresh, tool calls, uploads, and two-user isolation

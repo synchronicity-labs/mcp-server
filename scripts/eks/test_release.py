@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,9 @@ import release
 SOURCE = 'a' * 40
 REVISION = 'b' * 40
 DIGEST = 'sha256:' + 'c' * 64
+BUILD_RUN = '1234'
+BUILD_ATTEMPT = 2
+IMAGE_TAG = f'sha-{SOURCE}-{BUILD_RUN}-{BUILD_ATTEMPT}'
 
 
 def acceptance():
@@ -151,27 +155,85 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app('production', acceptance=record)
 
-    def test_refuses_public_host_wrong_environment_and_mutable_image(self):
+    def test_refuses_public_host_wrong_environment_and_non_digest_image(self):
         for host in ['mcp.sync.so', 'mcp.prod.sync-internal.com', 'bad.dev.sync-internal.com.evil.test']:
             with self.assertRaises(ValueError):
                 release.application('dev', SOURCE, DIGEST, REVISION, 'https://example.com', host=host)
         with self.assertRaises(ValueError):
             release.application('dev', SOURCE, 'latest', REVISION, 'https://example.com', host='mcp.dev.sync-internal.com')
 
-    def test_registry_requires_matching_digest_and_immutability(self):
-        repository = json.dumps({'repositories': [{'imageTagMutability': 'IMMUTABLE', 'repositoryUri': release.IMAGE}]})
-        image = json.dumps({'imageDetails': [{'imageDigest': DIGEST}]})
-        with patch('release.run', side_effect=[repository, image]):
-            release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', return_value=repository.replace(release.IMAGE, 'other-account/repository')):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', return_value=repository.replace('IMMUTABLE', 'MUTABLE')):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', side_effect=[repository, image.replace(DIGEST, 'other')]):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
+    def test_registry_uses_trusted_image_receipt_and_exact_digest_with_mutable_tags(self):
+        build = {'id': int(BUILD_RUN), 'path': '.github/workflows/eks-image.yml@refs/heads/main',
+                 'head_repository': {'full_name': release.GITHUB_REPO}, 'head_branch': 'main',
+                 'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success',
+                 'run_attempt': BUILD_ATTEMPT}
+        receipt = {'source_sha': SOURCE, 'image': release.IMAGE + '@' + DIGEST,
+                   'image_tag': IMAGE_TAG}
+        repository = {'repositories': [
+            {'imageTagMutability': 'MUTABLE', 'repositoryUri': release.IMAGE},
+        ]}
+        image = {'imageDetails': [{'imageDigest': DIGEST}]}
+
+        def command(*args):
+            if args[:2] == ('gh', 'api'):
+                self.assertEqual(args[2], f'repos/{release.GITHUB_REPO}/actions/runs/{BUILD_RUN}')
+                return json.dumps(build)
+            if args[:3] == ('gh', 'run', 'download'):
+                self.assertEqual(args[3:-1], (BUILD_RUN, '--repo', release.GITHUB_REPO,
+                                              '--name', f'mcp-eks-image-{SOURCE}-{BUILD_ATTEMPT}',
+                                              '--dir'))
+                (Path(args[-1]) / 'image-receipt.json').write_text(json.dumps(receipt))
+                return ''
+            if args[:3] == ('aws', 'ecr', 'describe-repositories'):
+                return json.dumps(repository)
+            self.assertEqual(args[:3], ('aws', 'ecr', 'describe-images'))
+            self.assertIn(f'imageTag={IMAGE_TAG}', args)
+            return json.dumps(image)
+
+        with patch('release.run', side_effect=command):
+            self.assertEqual(release.validate_image(SOURCE, DIGEST, BUILD_RUN), {
+                **receipt, 'build_run_id': BUILD_RUN, 'build_run_attempt': BUILD_ATTEMPT,
+            })
+            for mapping, field, value in [
+                (build, 'path', '.github/workflows/verify.yml'),
+                (build, 'head_repository', {'full_name': 'another/mcp-server'}),
+                (build, 'head_branch', 'dev'),
+                (build, 'event', 'pull_request'),
+                (build, 'status', 'in_progress'),
+                (build, 'conclusion', 'failure'),
+                (receipt, 'source_sha', 'd' * 40),
+                (receipt, 'image', release.IMAGE + '@sha256:' + 'e' * 64),
+                (receipt, 'image_tag', f'sha-{SOURCE}-{BUILD_RUN}-1'),
+                (repository['repositories'][0], 'repositoryUri', 'other-account/repository'),
+                (image['imageDetails'][0], 'imageDigest', 'sha256:' + 'e' * 64),
+            ]:
+                with self.subTest(field=field, value=value), patch.dict(mapping, {field: value}):
+                    with self.assertRaises(ValueError):
+                        release.validate_image(SOURCE, DIGEST, BUILD_RUN)
+            for run_id in ('', 'refs/heads/main', '--all'):
+                with self.subTest(run_id=run_id), self.assertRaisesRegex(ValueError, 'run ID'):
+                    release.validate_image(SOURCE, DIGEST, run_id)
+
+    def test_selected_manifest_tree_does_not_supply_release_tooling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            selected = Path(directory)
+            shutil.copytree(release.ROOT / 'infra/k8s', selected / 'infra/k8s')
+            old_tool = selected / 'scripts/eks/release.py'
+            old_tool.parent.mkdir(parents=True)
+            old_tool.write_text('raise RuntimeError("old release tool")\n')
+
+            self.assertEqual(release.delivery_fingerprint(selected), release.delivery_fingerprint())
+            deploy_manifest = selected / 'infra/k8s/base/deployment.yaml'
+            deploy_manifest.write_text(deploy_manifest.read_text().replace('replicas: 2', 'replicas: 3'))
+            result = release.render(app(), selected)
+            deployment = next(x for x in yaml.safe_load_all(result) if x['kind'] == 'Deployment')
+            self.assertEqual(deployment['spec']['replicas'], 3)
+            with self.assertRaisesRegex(ValueError, 'Delivery configuration changed'):
+                release.validate_acceptance(acceptance(), SOURCE, DIGEST, selected)
+            dev_overlay = selected / 'infra/k8s/overlays/dev/kustomization.yaml'
+            dev_overlay.write_text(dev_overlay.read_text().replace('namespace: sync-api', 'namespace: sync-mcp'))
+            with self.assertRaisesRegex(ValueError, 'must deploy in the sync-api namespace'):
+                release.render(app(), selected)
 
     def test_deployment_prunes_retired_resources_and_writes_receipt(self):
         previous = app()
