@@ -29,4 +29,14 @@ describe('portable cancellation composition', () => {
     expect(remove).toHaveBeenCalledOnce();
     expect(combined.signal.aborted).toBe(false);
   });
+
+  it('leaves no listener behind when the same signal is passed twice', () => {
+    const parent = new AbortController();
+    const add = vi.spyOn(parent.signal, 'addEventListener');
+    const remove = vi.spyOn(parent.signal, 'removeEventListener');
+    combineSignals([parent.signal, parent.signal]).dispose();
+    expect(remove.mock.calls.map(([, listener]) => listener)).toEqual(
+      add.mock.calls.map(([, listener]) => listener),
+    );
+  });
 });

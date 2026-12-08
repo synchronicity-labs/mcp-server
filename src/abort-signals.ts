@@ -9,7 +9,8 @@ export function combineSignals(signals: AbortSignal[]): {
     for (const [signal, listener] of listeners) signal.removeEventListener('abort', listener);
     listeners.clear();
   };
-  for (const signal of signals) {
+  // One listener per signal: a repeated signal would replace its Map entry and leak a listener.
+  for (const signal of new Set(signals)) {
     const abort = () => {
       controller.abort(signal.reason);
       dispose();
