@@ -19,32 +19,55 @@ const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.u
   .packageManager.replace(/^pnpm@/, '')
   .split('+')[0];
 
-// A pnpm archive that reports the pinned version, so only its checksum can reject it.
-function fakeArchive(directory) {
-  const content = join(directory, 'content');
-  mkdirSync(content);
-  writeFileSync(join(content, 'pnpm'), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
-  const archive = join(directory, 'archive.tar.gz');
-  assert.equal(spawnSync('tar', ['-czf', archive, '-C', content, 'pnpm']).status, 0);
-  return archive;
+// Archives whose pnpm reports the pinned version, so only a checksum can reject them.
+function fakeArchives(directory) {
+  const binary = join(directory, 'binary');
+  const npm = join(directory, 'npm', 'package');
+  mkdirSync(binary);
+  mkdirSync(join(npm, 'dist'), { recursive: true });
+  const pnpm = `#!/bin/sh\necho ${version}\n`;
+  writeFileSync(join(binary, 'pnpm'), pnpm, { mode: 0o755 });
+  writeFileSync(join(npm, 'pnpm'), pnpm, { mode: 0o755 });
+  writeFileSync(join(npm, 'dist', 'node-gyp'), '');
+  const tar = (archive, cwd, ...paths) =>
+    assert.equal(
+      spawnSync('tar', ['-czf', join(directory, archive), '-C', cwd, ...paths]).status,
+      0,
+    );
+  tar('github.tar.gz', binary, 'pnpm');
+  tar('exe.tgz', join(npm, '..'), 'package/dist');
+  tar('platform.tgz', join(npm, '..'), 'package/pnpm');
+  return {
+    github: join(directory, 'github.tar.gz'),
+    exe: join(directory, 'exe.tgz'),
+    platform: join(directory, 'platform.tgz'),
+  };
 }
 
-function install(checksums) {
+/** Runs the action with GitHub Releases or, when it fails, the npm registry serving fakes. */
+function install(source, checksums) {
   const root = mkdtempSync(join(tmpdir(), 'install-pnpm-'));
-  const archive = fakeArchive(root);
+  const archives = fakeArchives(root);
   const bin = join(root, 'bin');
   mkdirSync(bin);
-  // GitHub Releases serves the fake archive; the npm registry is unreachable.
   writeFileSync(
     join(bin, 'curl'),
-    `#!/bin/sh\nwhile [ "$#" -gt 0 ]; do [ "$1" = --output ] && cp "${archive}" "$2"; shift; done\n`,
+    source === 'github'
+      ? `#!/bin/sh\nwhile [ "$#" -gt 0 ]; do [ "$1" = --output ] && cp "${archives.github}" "$2"; shift; done\n`
+      : '#!/bin/sh\nexit 22\n',
   );
-  writeFileSync(join(bin, 'npm'), '#!/bin/sh\nexit 1\n');
+  // npm pack writes @pnpm/<name>@<version> as pnpm-<name>-<version>.tgz in its directory.
+  writeFileSync(
+    join(bin, 'npm'),
+    source === 'npm'
+      ? `#!/bin/sh\nfor arg; do case "$arg" in @pnpm/exe@*) cp "${archives.exe}" "pnpm-exe-${version}.tgz" ;; @pnpm/*@*) name="\${arg#@pnpm/}"; cp "${archives.platform}" "pnpm-\${name%@*}-${version}.tgz" ;; esac; done\n`
+      : '#!/bin/sh\nexit 1\n',
+  );
   chmodSync(join(bin, 'curl'), 0o755);
   chmodSync(join(bin, 'npm'), 0o755);
   const githubPath = join(root, 'github-path');
   const checksumsFile = join(root, 'checksums.txt');
-  writeFileSync(checksumsFile, checksums(archive));
+  writeFileSync(checksumsFile, checksums(archives));
   const result = spawnSync('bash', [script], {
     cwd: new URL('..', import.meta.url).pathname,
     encoding: 'utf8',
@@ -65,16 +88,40 @@ const assets = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'].map(
 );
 const pinsFor = (hash) => assets.map((asset) => `${hash}  v${version}/${asset}\n`).join('');
 
-void test('refuses a downloaded archive that does not match its pinned checksum', () => {
-  const result = install(() => pinsFor('0'.repeat(64)));
+const ZERO = '0'.repeat(64);
+// The npm package the action tries first on this machine, as install-pnpm.sh maps it.
+const npmPlatform = `exe.${process.platform}-${process.arch}`;
+const npmPins = (exe, platform) =>
+  `${exe}  v${version}/pnpm-exe-${version}.tgz\n${platform}  v${version}/pnpm-${npmPlatform}-${version}.tgz\n`;
+
+void test('refuses a GitHub archive that does not match its pinned checksum', () => {
+  const result = install('github', () => pinsFor(ZERO));
   assert.notEqual(result.status, 0, result.stdout);
   assert.equal(result.onPath, false);
 });
 
-void test('installs a downloaded archive that matches its pinned checksum', () => {
-  const result = install((archive) => pinsFor(sha256(archive)));
+void test('installs a GitHub archive that matches its pinned checksum', () => {
+  const result = install('github', ({ github }) => pinsFor(sha256(github)));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.onPath, true);
+});
+
+void test('installs npm archives that match their pinned checksums', () => {
+  const result = install('npm', ({ exe, platform }) => npmPins(sha256(exe), sha256(platform)));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.onPath, true);
+});
+
+void test('refuses an npm @pnpm/exe archive that does not match its pinned checksum', () => {
+  const result = install('npm', ({ platform }) => npmPins(ZERO, sha256(platform)));
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.equal(result.onPath, false);
+});
+
+void test('refuses an npm platform archive that does not match its pinned checksum', () => {
+  const result = install('npm', ({ exe }) => npmPins(sha256(exe), ZERO));
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.equal(result.onPath, false);
 });
 
 void test('pins every archive the action can download for the package.json version', () => {
