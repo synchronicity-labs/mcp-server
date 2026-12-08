@@ -222,6 +222,22 @@ describe('organizations on the hosted server', () => {
     ).toEqual([ACME.id]);
   });
 
+  it('points a write without organizationId at organizations_select, not at an input it drops', async () => {
+    const { baseUrl, calls } = await api();
+    const { call } = await hosted(baseUrl);
+    const first = await call('lipsync_create', { ...lipsync, organizationId: ACME.id });
+    const { projectId } = first.structuredContent as { projectId: string };
+
+    calls.length = 0;
+    const rename = { projectId, name: 'Renamed', projectIntent: 'explicit' };
+    const refused = await call('projects_rename', rename);
+    expect(refused.isError).toBe(true);
+    const message = JSON.stringify(refused.content);
+    expect(message).toContain('organizations_select');
+    expect(message).not.toContain('Pass organizationId');
+    expect(calls).toEqual([]);
+  });
+
   it('treats the credential’s own organization as current for later writes', async () => {
     const { baseUrl, calls } = await api();
     const { call } = await hosted(baseUrl);

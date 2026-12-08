@@ -288,6 +288,30 @@ describe('upload source destination enforcement at the tool boundary', () => {
     });
   });
 
+  it('downloads through the undici package, so Node 22 and 24 built-in fetch never get its dispatcher', async () => {
+    const { upload, request } = setup();
+    const stored = stageStorage(request);
+    const storageFetch = globalThis.fetch;
+    // As on Node 22: it bundles undici 6, whose fetch rejects this package's Agent.
+    const versions = process.versions;
+    Object.defineProperty(process, 'versions', { value: { ...versions, undici: '6.29.1' } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        if (init && 'dispatcher' in init) throw new TypeError('invalid onRequestStart method');
+        return storageFetch(input, init);
+      }),
+    );
+    try {
+      await expect(upload('http://uploads.test/source')).resolves.toMatchObject({
+        assetId: 'durable-asset',
+      });
+      expect(Buffer.concat(stored).toString()).toBe('offline uploaded bytes');
+    } finally {
+      Object.defineProperty(process, 'versions', { value: versions });
+    }
+  });
+
   it('releases a timed-out source connection while DNS is still pending', async () => {
     vi.mocked(lookup).mockImplementation(() => {});
     const { upload, request, runtime } = setup({ timeoutMs: 30 });

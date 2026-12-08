@@ -1586,13 +1586,23 @@ function createProfiledServer(
   return server;
 }
 
-function rememberedElsewhere(remembered: RanIn, session: OrganizationSession): Error {
+function rememberedElsewhere(
+  tool: McpToolDefinition,
+  remembered: RanIn,
+  session: OrganizationSession,
+): Error {
   const id = remembered?.id ?? session.defaultId();
   const where = remembered
     ? `organization ${remembered.name ?? remembered.id}`
     : 'the default organization of this connection';
+  // Only tools that declare organizationId keep it; the others' input schema drops it.
+  const step = !id
+    ? 'Switch back with organizations_select'
+    : 'organizationId' in tool.inputSchema
+      ? `Pass organizationId "${id}" to work in that organization`
+      : `Switch to it with organizations_select (organizationId "${id}")`;
   return new Error(
-    `This request uses an id created in ${where}, but this session now runs in ${session.selected?.name ?? 'another organization'}. ${id ? `Pass organizationId "${id}" to work in that organization` : 'Switch back with organizations_select'}, or use media and projects from the current one.`,
+    `This request uses an id created in ${where}, but this session now runs in ${session.selected?.name ?? 'another organization'}. ${step}, or use media and projects from the current one.`,
   );
 }
 
@@ -1615,7 +1625,7 @@ function organizationForCall(
   if (remembered === undefined || session.isCurrent(remembered)) return session.selected;
   // null: the credential's own organization, which a call reaches by sending no header.
   if (followsRememberedIds(tool)) return remembered ?? undefined;
-  if (args.organizationId === undefined) throw rememberedElsewhere(remembered, session);
+  if (args.organizationId === undefined) throw rememberedElsewhere(tool, remembered, session);
   return session.selected;
 }
 

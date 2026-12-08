@@ -32,6 +32,7 @@ import { createOAuthProvider } from './auth/oauth-provider.js';
 import { resourceMetadataUrl } from './auth/resource-metadata.js';
 import { declaresCards } from './client-profile.js';
 import type { SyncMcpConfig } from './config.js';
+import { createFaviconHandler } from './favicon.js';
 import { finalErrorHandler, requireStatusToken } from './http-errors.js';
 import { HttpSession, isSessionControlRequest } from './http-session.js';
 import { readOAuthResponseText } from './oauth-response.js';
@@ -477,18 +478,8 @@ export async function startHttpServer(
     res.type('text/plain').send(OPENAI_APPS_CHALLENGE_TOKEN);
   });
 
-  // Favicon — proxy the Sync logo for connector branding
-  app.get('/favicon.ico', async (_req, res) => {
-    const upstream = await fetch('https://sync.so/favicon.ico');
-    if (!upstream.ok) {
-      res.status(404).end();
-      return;
-    }
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/x-icon');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    res.send(buffer);
-  });
+  // Favicon: the Sync logo for connector branding, read from sync.so at most once a day.
+  app.get('/favicon.ico', createFaviconHandler());
 
   // ChatGPT may send client credentials via HTTP Basic Auth. Also, after an MCP
   // server restart, the SDK can recover registered client metadata but not the
@@ -913,7 +904,8 @@ export async function startHttpServer(
         () => session.handleRequest(req, res, !!initializedSessionId),
         ownerKey,
       );
-      if (initializedSessionId && res.statusCode >= 400)
+      // A client that left before the response never learned the session id.
+      if (initializedSessionId && (res.statusCode >= 400 || !res.writableEnded))
         await sessions.remove(initializedSessionId, 'initialization_failed');
       else recordInitialization(ownerKey, token);
     } catch (error) {
