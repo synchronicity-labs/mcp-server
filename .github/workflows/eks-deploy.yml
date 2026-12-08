@@ -12,6 +12,9 @@ on:
       image_digest:
         description: Immutable multi-platform sha256 digest
         required: true
+      build_run_id:
+        description: Successful MCP EKS image workflow run ID
+        required: true
       manifest_sha:
         description: Reviewed manifest commit on main
         required: true
@@ -32,6 +35,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       IMAGE_DIGEST: ${{ inputs.image_digest }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha }}
       EKS_ENVIRONMENT: ${{ inputs.environment }}
       DEV_HOST: ${{ vars.EKS_TEST_HOSTNAME }}
@@ -97,6 +101,7 @@ jobs:
           fi
           python scripts/eks/release.py deploy --environment "$EKS_ENVIRONMENT" \
             --source "$SOURCE_SHA" --digest "$IMAGE_DIGEST" --revision "$MANIFEST_SHA" \
+            --build-run "$BUILD_RUN_ID" \
             --readiness "$READINESS" --output "$RUNNER_TEMP/mcp-release" "${edge[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

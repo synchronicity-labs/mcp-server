@@ -18,8 +18,7 @@ def main():
         'secret_present': kube + ['get', 'secret', 'sync-mcp-config', '-n', NAMESPACE, '-o', 'name'],
         'nodes_visible': kube + ['get', 'nodes', '-o', 'name'],
         'registry': ['aws', 'ecr', 'describe-repositories', '--region', 'us-east-1',
-                     '--repository-names', 'sync-product/mcp-server', '--query',
-                     'repositories[].{uri:repositoryUri,immutability:imageTagMutability}'],
+                     '--repository-names', 'sync-product/mcp-server', '--query', 'repositories[].repositoryUri'],
     }
     failed = False
     for name, command in checks.items():

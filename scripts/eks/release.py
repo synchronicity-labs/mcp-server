@@ -13,7 +13,8 @@ from urllib.parse import urlparse
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-REPO = 'https://github.com/synchronicity-labs/mcp-server.git'
+GITHUB_REPO = 'synchronicity-labs/mcp-server'
+REPO = f'https://github.com/{GITHUB_REPO}.git'
 IMAGE = '428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server'
 NAMESPACE = 'sync-api'
 CLUSTERS = {'dev': 'sync-eks-dev-blue', 'production': 'sync-eks-prod',
@@ -150,16 +151,34 @@ def validate_environment(environment):
             policies[0].get('type', 'branch') == 'branch', 'Environment allows a non-main ref')
 
 
-def validate_image(source, digest):
+def validate_image(source, digest, build_run):
+    require(bool(re.fullmatch(r'[1-9][0-9]*', build_run or '')), 'Use a GitHub image build run ID')
+    build = json.loads(run('gh', 'api', f'repos/{GITHUB_REPO}/actions/runs/{build_run}'))
+    require(str(build.get('id')) == build_run and
+            build.get('path', '').partition('@')[0] == '.github/workflows/eks-image.yml' and
+            (build.get('head_repository') or {}).get('full_name') == GITHUB_REPO and
+            build.get('head_branch') == 'main' and build.get('event') == 'workflow_dispatch' and
+            build.get('status') == 'completed' and build.get('conclusion') == 'success',
+            'Use a successful MCP EKS image run from main in this repository')
+    attempt = build.get('run_attempt')
+    require(type(attempt) is int and attempt > 0, 'Invalid image build attempt')
+    artifact = f'mcp-eks-image-{source}-{attempt}'
+    tag = f'sha-{source}-{build_run}-{attempt}'
+    with tempfile.TemporaryDirectory() as directory:
+        run('gh', 'run', 'download', build_run, '--repo', GITHUB_REPO,
+            '--name', artifact, '--dir', directory)
+        receipt = json.loads((Path(directory) / 'image-receipt.json').read_text())
+    require(isinstance(receipt, dict) and receipt.get('source_sha') == source and
+            receipt.get('image') == IMAGE + '@' + digest and receipt.get('image_tag') == tag,
+            'Build receipt does not match the selected source, digest and image tag')
     response = json.loads(run('aws', 'ecr', 'describe-repositories', '--region', 'us-east-1',
                               '--repository-names', 'sync-product/mcp-server'))
     require(response['repositories'][0]['repositoryUri'] == IMAGE, 'Registry account or repository mismatch')
-    require(response['repositories'][0]['imageTagMutability'] == 'IMMUTABLE',
-            'ECR repository must have immutable tags without exclusions')
     image = json.loads(run('aws', 'ecr', 'describe-images', '--region', 'us-east-1',
                           '--repository-name', 'sync-product/mcp-server', '--image-ids',
-                          f'imageTag=sha-{source}'))
-    require(image['imageDetails'][0]['imageDigest'] == digest, 'Digest does not match the source tag')
+                          f'imageTag={tag}'))
+    require(image['imageDetails'][0]['imageDigest'] == digest, 'Digest does not match the published image tag')
+    return {**receipt, 'build_run_id': build_run, 'build_run_attempt': attempt}
 
 
 def validate_target_group(arn):
@@ -207,6 +226,7 @@ def main():
     parser.add_argument('--environment', required=True, choices=CLUSTERS)
     parser.add_argument('--source', required=True)
     parser.add_argument('--digest', required=True)
+    parser.add_argument('--build-run')
     parser.add_argument('--revision', required=True)
     parser.add_argument('--host', default='')
     parser.add_argument('--readiness', required=True)
@@ -219,12 +239,12 @@ def main():
                       args.readiness, host=args.host, acceptance=acceptance, target_group=args.target_group)
     if args.action == 'deploy':
         require(os.environ.get('GITHUB_REF') == 'refs/heads/main', 'Deploy only from the main workflow')
-        require(os.environ.get('GITHUB_REPOSITORY') == 'synchronicity-labs/mcp-server', 'Wrong repository')
+        require(os.environ.get('GITHUB_REPOSITORY') == GITHUB_REPO, 'Wrong repository')
         require(run('git', 'rev-parse', 'HEAD') == args.revision, 'Checkout must match manifest revision')
         for commit in [args.source, args.revision]:
             run('git', 'merge-base', '--is-ancestor', commit, 'origin/main')
         validate_environment(args.environment)
-        validate_image(args.source, args.digest)
+        image_receipt = validate_image(args.source, args.digest, args.build_run)
         if args.environment != 'dev':
             validate_target_group(args.target_group)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -232,6 +252,7 @@ def main():
     (args.output / 'application.yaml').write_text(yaml.safe_dump(app, sort_keys=False))
     (args.output / 'rendered.yaml').write_text(render(app))
     if args.action == 'deploy':
+        (args.output / 'verified-image-receipt.json').write_text(json.dumps(image_receipt, indent=2) + '\n')
         deploy(app, args.output)
     print(f'{args.action}: {app["metadata"]["name"]}; public DNS unchanged')
 

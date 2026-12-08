@@ -14,6 +14,9 @@ import release
 SOURCE = 'a' * 40
 REVISION = 'b' * 40
 DIGEST = 'sha256:' + 'c' * 64
+BUILD_RUN = '1234'
+BUILD_ATTEMPT = 2
+IMAGE_TAG = f'sha-{SOURCE}-{BUILD_RUN}-{BUILD_ATTEMPT}'
 
 
 def acceptance():
@@ -158,20 +161,57 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.application('dev', SOURCE, 'latest', REVISION, 'https://example.com', host='mcp.dev.sync-internal.com')
 
-    def test_registry_requires_matching_digest_and_immutability(self):
-        repository = json.dumps({'repositories': [{'imageTagMutability': 'IMMUTABLE', 'repositoryUri': release.IMAGE}]})
-        image = json.dumps({'imageDetails': [{'imageDigest': DIGEST}]})
-        with patch('release.run', side_effect=[repository, image]):
-            release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', return_value=repository.replace(release.IMAGE, 'other-account/repository')):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', return_value=repository.replace('IMMUTABLE', 'MUTABLE')):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
-        with patch('release.run', side_effect=[repository, image.replace(DIGEST, 'other')]):
-            with self.assertRaises(ValueError):
-                release.validate_image(SOURCE, DIGEST)
+    def test_registry_uses_trusted_image_receipt_and_exact_digest_with_mutable_tags(self):
+        build = {'id': int(BUILD_RUN), 'path': '.github/workflows/eks-image.yml@refs/heads/main',
+                 'head_repository': {'full_name': release.GITHUB_REPO}, 'head_branch': 'main',
+                 'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success',
+                 'run_attempt': BUILD_ATTEMPT}
+        receipt = {'source_sha': SOURCE, 'image': release.IMAGE + '@' + DIGEST,
+                   'image_tag': IMAGE_TAG}
+        repository = {'repositories': [
+            {'imageTagMutability': 'MUTABLE', 'repositoryUri': release.IMAGE},
+        ]}
+        image = {'imageDetails': [{'imageDigest': DIGEST}]}
+
+        def command(*args):
+            if args[:2] == ('gh', 'api'):
+                self.assertEqual(args[2], f'repos/{release.GITHUB_REPO}/actions/runs/{BUILD_RUN}')
+                return json.dumps(build)
+            if args[:3] == ('gh', 'run', 'download'):
+                self.assertEqual(args[3:-1], (BUILD_RUN, '--repo', release.GITHUB_REPO,
+                                              '--name', f'mcp-eks-image-{SOURCE}-{BUILD_ATTEMPT}',
+                                              '--dir'))
+                (Path(args[-1]) / 'image-receipt.json').write_text(json.dumps(receipt))
+                return ''
+            if args[:3] == ('aws', 'ecr', 'describe-repositories'):
+                return json.dumps(repository)
+            self.assertEqual(args[:3], ('aws', 'ecr', 'describe-images'))
+            self.assertIn(f'imageTag={IMAGE_TAG}', args)
+            return json.dumps(image)
+
+        with patch('release.run', side_effect=command):
+            self.assertEqual(release.validate_image(SOURCE, DIGEST, BUILD_RUN), {
+                **receipt, 'build_run_id': BUILD_RUN, 'build_run_attempt': BUILD_ATTEMPT,
+            })
+            for mapping, field, value in [
+                (build, 'path', '.github/workflows/verify.yml'),
+                (build, 'head_repository', {'full_name': 'another/mcp-server'}),
+                (build, 'head_branch', 'dev'),
+                (build, 'event', 'pull_request'),
+                (build, 'status', 'in_progress'),
+                (build, 'conclusion', 'failure'),
+                (receipt, 'source_sha', 'd' * 40),
+                (receipt, 'image', release.IMAGE + '@sha256:' + 'e' * 64),
+                (receipt, 'image_tag', f'sha-{SOURCE}-{BUILD_RUN}-1'),
+                (repository['repositories'][0], 'repositoryUri', 'other-account/repository'),
+                (image['imageDetails'][0], 'imageDigest', 'sha256:' + 'e' * 64),
+            ]:
+                with self.subTest(field=field, value=value), patch.dict(mapping, {field: value}):
+                    with self.assertRaises(ValueError):
+                        release.validate_image(SOURCE, DIGEST, BUILD_RUN)
+            for run_id in ('', 'refs/heads/main', '--all'):
+                with self.subTest(run_id=run_id), self.assertRaisesRegex(ValueError, 'run ID'):
+                    release.validate_image(SOURCE, DIGEST, run_id)
 
     def test_deployment_prunes_retired_resources_and_writes_receipt(self):
         previous = app()
