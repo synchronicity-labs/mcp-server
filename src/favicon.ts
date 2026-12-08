@@ -14,13 +14,28 @@ async function download(fetchIcon: typeof fetch): Promise<Icon | undefined> {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const declared = Number(response.headers.get('content-length') ?? 0);
-  if (!response.ok || declared > MAX_BYTES) {
+  if (!response.ok || !response.body || declared > MAX_BYTES) {
     await response.body?.cancel().catch(() => {});
     return undefined;
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.byteLength > MAX_BYTES) return undefined;
-  return { type: response.headers.get('content-type') || 'image/x-icon', bytes };
+  // Count bytes as they arrive: Content-Length can be absent or describe the encoded body.
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BYTES) {
+      await reader.cancel().catch(() => {});
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  return {
+    type: response.headers.get('content-type') || 'image/x-icon',
+    bytes: Buffer.concat(chunks),
+  };
 }
 
 /**

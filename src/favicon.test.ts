@@ -25,6 +25,19 @@ it('refuses an oversized logo instead of buffering it', async () => {
   expect(await serve(createFaviconHandler(fetchIcon))).toMatchObject({ status: 404 });
 });
 
+it('stops reading an endless logo with no Content-Length at the size cap', async () => {
+  let pulled = 0;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += 1;
+      controller.enqueue(new Uint8Array(64 * 1024));
+    },
+  });
+  const fetchIcon = vi.fn(async () => new Response(endless));
+  expect(await serve(createFaviconHandler(fetchIcon))).toMatchObject({ status: 404 });
+  expect(pulled).toBeLessThanOrEqual(6);
+});
+
 it('answers 404 after a failed read and retries only after a minute', async () => {
   let now = 0;
   const fetchIcon = vi
