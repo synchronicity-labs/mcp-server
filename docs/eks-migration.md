@@ -53,7 +53,9 @@ python3 -m venv .cache/eks-python
 3. Run **MCP EKS deployment** with environment `dev`, the accepted source and digest,
    the image build run ID, and the reviewed manifest SHA. Deployment verifies
    the receipt from the successful main-branch image run and checks that ECR
-   still maps the recorded tag to that digest. Verify the exact pod image, TLS, readiness,
+   still maps the recorded tag to that digest. The current main workflow verifies
+   and renders the selected manifest, including when an operator selects an
+   older reviewed manifest SHA. Verify the exact pod image, TLS, readiness,
    configuration, upstream API and monitoring. Use an authenticated private
    ChatGPT connector at the dev host. Dev uses `dev-api.sync.so`.
 4. Exercise login, token refresh, tool calls, uploads, and two-user isolation

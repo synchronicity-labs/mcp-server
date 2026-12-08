@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -212,6 +213,23 @@ class ReleaseTests(unittest.TestCase):
             for run_id in ('', 'refs/heads/main', '--all'):
                 with self.subTest(run_id=run_id), self.assertRaisesRegex(ValueError, 'run ID'):
                     release.validate_image(SOURCE, DIGEST, run_id)
+
+    def test_selected_manifest_tree_does_not_supply_release_tooling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            selected = Path(directory)
+            shutil.copytree(release.ROOT / 'infra/k8s', selected / 'infra/k8s')
+            old_tool = selected / 'scripts/eks/release.py'
+            old_tool.parent.mkdir(parents=True)
+            old_tool.write_text('raise RuntimeError("old release tool")\n')
+
+            self.assertEqual(release.delivery_fingerprint(selected), release.delivery_fingerprint())
+            deploy_manifest = selected / 'infra/k8s/base/deployment.yaml'
+            deploy_manifest.write_text(deploy_manifest.read_text().replace('replicas: 2', 'replicas: 3'))
+            result = release.render(app(), selected)
+            deployment = next(x for x in yaml.safe_load_all(result) if x['kind'] == 'Deployment')
+            self.assertEqual(deployment['spec']['replicas'], 3)
+            with self.assertRaisesRegex(ValueError, 'Delivery configuration changed'):
+                release.validate_acceptance(acceptance(), SOURCE, DIGEST, selected)
 
     def test_deployment_prunes_retired_resources_and_writes_receipt(self):
         previous = app()
