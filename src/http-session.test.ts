@@ -185,3 +185,62 @@ it('releases every SDK graph and isolates request-zero cancellation between tabs
     await new Promise<void>((resolve) => listener.close(() => resolve()));
   }
 });
+
+it('answers events requests sent before notifications/initialized, and nothing else', async () => {
+  const factory = () => {
+    const server = new McpServer({ name: 'events-fixture', version: '1' });
+    server.registerTool('noop', {}, () => ({ content: [] }));
+    server.server.setRequestHandler('events/subscribe', { params: z.looseObject({}) }, () => ({
+      id: 'sub_1',
+      refreshBefore: null,
+      cursor: null,
+      truncated: false,
+    }));
+    return server;
+  };
+  const session = new HttpSession('openai-mcp (codex)', factory, () => {});
+  const app = express();
+  app.use(express.json());
+  app.post('/', async (req, res) => {
+    await session.handleRequest(req, res, req.body.method === 'initialize');
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const post = (body: object) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2025-03-26',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', ...body }),
+    });
+  try {
+    await (
+      await post({
+        id: 1,
+        method: 'initialize',
+        params: {
+          clientInfo: { name: 'openai-mcp (codex)', version: '1' },
+          capabilities: {},
+          protocolVersion: '2025-03-26',
+        },
+      })
+    ).text();
+    // As ChatGPT's events client does: subscribe straight after initialize.
+    const subscribed = await post({ id: 2, method: 'events/subscribe', params: {} });
+    expect(subscribed.status).toBe(200);
+    expect(await subscribed.json()).toMatchObject({ id: 2, result: { id: 'sub_1' } });
+    const early = await post({ id: 3, method: 'tools/list' });
+    expect(early.status).toBe(400);
+    await early.text();
+    await (await post({ method: 'notifications/initialized' })).text();
+    const listed = await post({ id: 4, method: 'tools/list' });
+    expect(await listed.text()).toContain('noop');
+  } finally {
+    await session.close();
+    listener.close();
+  }
+});
