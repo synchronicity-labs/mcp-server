@@ -3,7 +3,7 @@ import { isIP, type LookupFunction } from 'node:net';
 import ipaddr from 'ipaddr.js';
 import { Agent } from 'undici';
 
-function isPublicAddress(value: string): boolean {
+export function isPublicAddress(value: string): boolean {
   if (!isIP(value)) return false;
   const address = ipaddr.parse(value);
   if (address.range() !== 'unicast') return false;
@@ -25,19 +25,26 @@ export function validatedUploadSourceUrl(value: string): string {
   return url.href;
 }
 
-const publicLookup: LookupFunction = (hostname, options, callback) => {
-  // Resolve inside the socket connection, and return only these checked addresses
-  // to the connector. There is no subsequent DNS resolution for a rebind to alter.
-  lookup(hostname, { all: true, verbatim: true }, (error, addresses) => {
-    if (error) return callback(error, '');
-    const first = addresses[0];
-    if (!first || addresses.some(({ address }) => !isPublicAddress(address))) {
-      return callback(new Error('Upload sources must resolve only to public destinations.'), '');
-    }
-    if (options.all) callback(null, addresses);
-    else callback(null, first.address, first.family);
-  });
-};
+/**
+ * A DNS lookup for undici's connector that resolves inside the socket connection and
+ * hands back only checked public addresses, so a rebind between check and dial is not
+ * possible. `refusal` is the error message for a host with any non-public address.
+ */
+export function publicOnlyLookup(refusal: string): LookupFunction {
+  return (hostname, options, callback) => {
+    lookup(hostname, { all: true, verbatim: true }, (error, addresses) => {
+      if (error) return callback(error, '');
+      const first = addresses[0];
+      if (!first || addresses.some(({ address }) => !isPublicAddress(address))) {
+        return callback(new Error(refusal), '');
+      }
+      if (options.all) callback(null, addresses);
+      else callback(null, first.address, first.family);
+    });
+  };
+}
+
+const publicLookup = publicOnlyLookup('Upload sources must resolve only to public destinations.');
 
 export function createUploadSourceDispatcher(signal: AbortSignal): Agent {
   // An explicit direct agent bypasses global/proxy dispatchers. A transfer owns

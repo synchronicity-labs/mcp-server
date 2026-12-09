@@ -22,6 +22,11 @@ export type SyncMcpConfig = {
   telemetry?: boolean;
   /** stdio only: optional directory attribution; see docs/telemetry.md. */
   referralSource?: string;
+  /**
+   * Hosted only: serve OpenAI MCP Events (generation.completed) to ChatGPT sessions.
+   * Off unless SYNC_MCP_EVENTS is true; see docs/mcp-events.md.
+   */
+  events?: boolean;
   /** The skills bundle served as skill:// resources (src/skill-resources.ts); unset serves none. */
   skillsDirectory?: string;
   chatgptApp?: {
@@ -94,6 +99,7 @@ export function resolveConfig(overrides: Partial<SyncMcpConfig> = {}): SyncMcpCo
     telemetry: resolveTelemetry(overrides.telemetry, process.env),
     referralSource,
     skillsDirectory: resolveSkillsDirectory(overrides),
+    events: resolveEvents(overrides),
     chatgptApp:
       overrides.chatgptApp ??
       (release
@@ -117,4 +123,13 @@ function resolveSkillsDirectory(overrides: Partial<SyncMcpConfig>): string {
 
 function resolveReferralSource(overrides: Partial<SyncMcpConfig>): string | undefined {
   return overrides.referralSource ?? process.env.SYNC_MCP_REFERRAL;
+}
+
+/** Only an explicit "true" or "1" turns MCP Events on. */
+export function parseEventsFlag(value: string | undefined): boolean {
+  return ['true', '1'].includes((value ?? '').trim().toLowerCase());
+}
+
+function resolveEvents(overrides: Partial<SyncMcpConfig>): boolean {
+  return overrides.events ?? parseEventsFlag(process.env.SYNC_MCP_EVENTS);
 }

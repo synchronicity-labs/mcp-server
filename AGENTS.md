@@ -26,6 +26,7 @@ published version, so bump both versions in any PR that edits `server.json`.
 | `src/tools/` | Hand-written tools; `generator.ts` turns public OpenAPI operations into generated tools |
 | `src/openapi/` | Fetches and parses `api.sync.so/api-json` at startup |
 | `src/http-server.ts`, `src/http-session.ts`, `src/session-registry.ts` | Express app, OAuth proxy routes, `/mcp`, `/health`, request-scoped MCP sessions |
+| `src/events/` | OpenAI MCP Events: `generation.completed` and `batch.completed` for ChatGPT, behind `SYNC_MCP_EVENTS`; see `docs/mcp-events.md` |
 | `src/telemetry/` | Usage events per session start and tool call, batched to `POST /v2/analytics/mcp-events`; see `docs/telemetry.md` |
 | `src/rate-limits.ts` | Request limits per verified user and OAuth client, plus per-address limits on rejected credentials |
 | `src/auth/` | OAuth proxy provider (SDK `server-legacy`), bearer verification, device auth for stdio |
@@ -78,7 +79,7 @@ already that large at `HEAD`. Lockfiles, snapshots, generated files and
 - **Generated tool names come from API operationIds.** Renaming a controller method in sync-api-v2 silently drops a hosted tool unless `HOSTED_HTTP_TOOL_ALLOWLIST` follows.
 - **App-only tools stay out of model-only clients.** Studio bridge tools and widget-only tools (`ui.visibility` without `model`) are hidden, and refuse direct calls, outside the ChatGPT app.
 - **Limit requests by verified user or OAuth client, never by address alone.** ChatGPT and Claude.ai reach the server from a few shared egress addresses, so an address limit throttles all of their users together. Address limits count only rejected credentials.
-- **Sessions, upload tickets and token caches live in one process.** Do not add replicas without cross-pod routing.
+- **Sessions, upload tickets, token caches and event subscriptions live in one process.** Do not add replicas without cross-pod routing.
 - **Skills live in synchronicity-labs/skills, not here.** Change a skill there, then bump the pin with `pnpm run skills:update`; the merge ships it as MCP resources and in the next plugin package. Never add `SKILL.md` content to this repository.
 - **Keep `undici` on the same major as Node's bundled undici.** The upload path hands an undici dispatcher to Node's built-in `fetch`.
 - **Server instructions are read from the top, and clients cut them.** ChatGPT and Codex are sure to have only the first 512 characters; Claude Code cuts at 4,096 (2,048 before v2.1.296). Keep `INSTRUCTIONS_OPENING` self-contained and under 512, rules that span tools in `INSTRUCTION_PARTS`, and guidance for one tool in that tool's description, not in `INSTRUCTION_TAIL`. `src/instruction-budget.test.ts` holds the limits.

@@ -41,6 +41,8 @@ import {
   UPLOAD_FALLBACK,
 } from './client-profile.js';
 import type { SyncMcpConfig } from './config.js';
+import { registerEventHandlers } from './events/handlers.js';
+import { EventsService } from './events/subscriptions.js';
 import { GENERATION_STATUS_HTML } from './generation-status-html.js';
 import {
   generationStatusMetadata,
@@ -1309,6 +1311,8 @@ function createProfiledServer(
   // run on servers that never see the handshake. Unset, the handshake itself answers.
   rendersCards?: boolean,
   skills?: SkillBundle,
+  // Hosted with the events flag on; only ChatGPT sessions get the events/* methods.
+  events?: EventsService,
 ): McpServer {
   let profile: ClientProfile | undefined;
   let clientName: string | undefined = httpClientName;
@@ -1346,6 +1350,7 @@ function createProfiledServer(
       ),
     },
   );
+  registerChatgptEvents(server, events, httpClientName ?? handshakeClientName);
   // Keep the SDK's input/output validation and execution. Hidden upload tools remain
   // callable only to return an actionable error; they cannot perform any upload.
   // jobs_create-many runs each item through the same checks as a client's own call. Found
@@ -1770,6 +1775,7 @@ export async function createMcpServerFactory(config: SyncMcpConfig): Promise<{
   );
 
   const skills = loadSkillBundle('sync', config.skillsDirectory);
+  const events = config.events ? startEventsService(config.baseUrl) : undefined;
   // Five presentation profiles at most (profileKey); never key this by untrusted client names.
   const sharedCatalog = {
     tools,
@@ -1799,8 +1805,28 @@ export async function createMcpServerFactory(config: SyncMcpConfig): Promise<{
         mcpSessionId,
         rendersCards,
         skills,
+        events,
       ),
   };
+}
+
+/** MCP Events for ChatGPT sessions only; Claude, Cursor and the rest keep their server. */
+function registerChatgptEvents(server: McpServer, events?: EventsService, clientName?: string) {
+  if (events && resolveClientProfile(clientName).name === 'chatgpt')
+    registerEventHandlers(server, events);
+}
+
+/** One per process: subscriptions outlive the per-request servers that create them. */
+function startEventsService(baseUrl: string): EventsService {
+  const events = new EventsService({
+    baseUrl,
+    log: (event, details) =>
+      process.stdout.write(
+        `${JSON.stringify({ timestamp: new Date().toISOString(), event, ...details })}\n`,
+      ),
+  });
+  events.start();
+  return events;
 }
 
 async function resolveAuth(
