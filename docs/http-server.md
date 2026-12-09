@@ -31,6 +31,7 @@ runs. Moved out of the README, which covers connecting a client.
 | `MCP_UPLOAD_MAX_BYTES` | Maximum declared or streamed size for a re-hosted upload | `536870912` (512 MiB) |
 | `MCP_UPLOAD_CONCURRENCY` | Maximum concurrent re-host uploads per process | `2` |
 | `MCP_UPLOAD_MAX_QUEUED` | Maximum re-host uploads waiting for process capacity | `8` |
+| `MCP_UPLOAD_MAX_PER_OWNER` | Running plus queued uploads one signed-in user, OAuth client and organization may hold, so one cannot fill the process | `4` |
 | `MCP_UPLOAD_RETRY_AFTER_MS` | Suggested retry delay returned by upload overload errors | `5000` (5 sec) |
 | `MCP_UPLOAD_TIMEOUT_MS` | End-to-end deadline for a queued or active re-host upload | `900000` (15 min) |
 

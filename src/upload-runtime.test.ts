@@ -20,6 +20,7 @@ describe('upload runtime', () => {
         MCP_UPLOAD_MAX_BYTES: '123',
         MCP_UPLOAD_CONCURRENCY: '4',
         MCP_UPLOAD_MAX_QUEUED: '7',
+        MCP_UPLOAD_MAX_PER_OWNER: '3',
         MCP_UPLOAD_RETRY_AFTER_MS: '9000',
         MCP_UPLOAD_TIMEOUT_MS: '12000',
       }),
@@ -27,6 +28,7 @@ describe('upload runtime', () => {
       maxBytes: 123,
       maxConcurrent: 4,
       maxQueued: 7,
+      maxPerOwner: 3,
       retryAfterMs: 9_000,
       timeoutMs: 12_000,
     });
@@ -58,12 +60,42 @@ describe('upload runtime', () => {
       active: 0,
       queued: 0,
       rejected: 1,
+      rejectedPerOwner: 0,
       completed: 2,
       failed: 0,
       cleanupFailures: 0,
       downloadedBytes: 0,
       uploadedBytes: 0,
     });
+  });
+
+  it('caps one owner’s running and queued uploads while others still get the pod', async () => {
+    const runtime = new UploadRuntime({
+      maxBytes: 100,
+      maxConcurrent: 2,
+      maxQueued: 8,
+      maxPerOwner: 4,
+      retryAfterMs: 2_500,
+      timeoutMs: 10_000,
+    });
+    const gate = deferred();
+    const held = Array.from({ length: 4 }, () =>
+      runtime.run(() => gate.promise, { owner: 'heavy' }),
+    );
+    await expect(runtime.run(async () => undefined, { owner: 'heavy' })).rejects.toMatchObject({
+      name: 'UploadOverloadedError',
+      code: 'UPLOAD_CAPACITY_EXCEEDED',
+      retryable: true,
+    } satisfies Partial<UploadOverloadedError>);
+    expect(runtime.snapshot()).toMatchObject({ active: 2, queued: 2, rejectedPerOwner: 1 });
+
+    // Another user still has the rest of the pod.
+    const other = runtime.run(async () => 'other', { owner: 'light' });
+    gate.resolve();
+    await expect(other).resolves.toBe('other');
+    await Promise.all(held);
+    // Finished uploads give the owner its slots back.
+    await expect(runtime.run(async () => 'again', { owner: 'heavy' })).resolves.toBe('again');
   });
 
   it('tracks downloaded and durably uploaded bytes', async () => {
