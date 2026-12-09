@@ -101,7 +101,7 @@ export class HttpSession {
       res.status(202).end();
       return;
     }
-    if (!initialize && !this.#initialized) {
+    if (!initialize && this.#awaitingHandshake(parsed)) {
       res.status(400).json({ error: 'Complete MCP initialization before sending requests' });
       return;
     }
@@ -187,6 +187,11 @@ export class HttpSession {
     }
   }
 
+  /** Whether these requests must wait for notifications/initialized; see isEventsRequest. */
+  #awaitingHandshake(parsed: ReadonlyArray<{ success: boolean; data?: unknown }>): boolean {
+    return !this.#initialized && !parsed.every(isEventsRequest);
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
     await Promise.allSettled(
@@ -196,4 +201,19 @@ export class HttpSession {
       }),
     );
   }
+}
+
+/**
+ * ChatGPT's MCP Events client sends events/subscribe and events/unsubscribe straight after
+ * initialize, before notifications/initialized (production, 2026-12-09). Those alone may
+ * come early; every other request still waits for the handshake to finish.
+ */
+function isEventsRequest(result: { success: boolean; data?: unknown }): boolean {
+  const method = (result.data as { method?: unknown } | undefined)?.method;
+  return (
+    result.success &&
+    typeof method === 'string' &&
+    method.startsWith('events/') &&
+    'id' in (result.data as object)
+  );
 }
