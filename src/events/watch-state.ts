@@ -10,7 +10,7 @@ import { isTerminal, jobStatus } from '../tools/job-status.js';
 export type Watched = { id: string; status?: string; createdAt?: string };
 
 // Generation and batch ids, and nothing that could smuggle markup into a cursor.
-const jobId = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
+const jobId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
 export function isFinished(job: Watched): boolean {
   return job.status !== undefined && isTerminal(jobStatus(job));
@@ -31,8 +31,15 @@ export type WatchState = {
   primed: boolean;
 };
 
-const MAX_PENDING = 100;
+/** The most jobs one read lists: five pages of 50 (event-kind.ts pages within it). */
+export const MAX_LISTED = 250;
+// Running jobs a subscription tracks; plan concurrency limits keep real counts far lower.
+const MAX_PENDING = 300;
 const MAX_ANNOUNCED = 200;
+// A delivery's cursor also holds the rest of its read's announcements (withUndelivered).
+const MAX_CURSOR_PENDING = MAX_PENDING + MAX_LISTED;
+/** Fits MAX_CURSOR_PENDING + MAX_ANNOUNCED ids, base64url-encoded, with room to spare. */
+export const MAX_CURSOR_LENGTH = 131_072;
 // A job can commit to the list a little after a newer one; re-read this far back.
 const SINCE_MARGIN_MS = 2 * 60_000;
 
@@ -43,7 +50,7 @@ export function initialState(now = Date.now()): WatchState {
 const cursorSchema = z.object({
   v: z.literal(1),
   s: z.iso.datetime({ offset: true }),
-  p: z.array(jobId).max(MAX_PENDING),
+  p: z.array(jobId).max(MAX_CURSOR_PENDING),
   a: z.array(jobId).max(MAX_ANNOUNCED),
   /** Whether the first read has run; absent means it has. */
   f: z.boolean().optional(),
@@ -57,7 +64,7 @@ export function encodeCursor(state: WatchState): string {
 
 /** The state a cursor carries, or undefined when it is not one this server issued. */
 export function decodeCursor(cursor: string): WatchState | undefined {
-  if (cursor.length > 16_384) return undefined;
+  if (cursor.length > MAX_CURSOR_LENGTH) return undefined;
   try {
     const parsed = cursorSchema.safeParse(
       JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')),

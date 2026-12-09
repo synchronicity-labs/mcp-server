@@ -5,6 +5,7 @@ import { getAuthOwner, getAuthToken } from '../auth/async-context.js';
 import { chosenOrganization } from '../organization-selection.js';
 import { EVENT_KINDS } from './kinds.js';
 import { type EventsService, SubscribeError } from './subscriptions.js';
+import { MAX_CURSOR_LENGTH } from './watch-state.js';
 import { secretKey, validCallbackUrl } from './webhook-delivery.js';
 
 /**
@@ -26,7 +27,7 @@ const subscribeParams = z.looseObject({
     url: deliveryUrl,
     secret: z.string().max(200),
   }),
-  cursor: z.string().max(16_384).nullable().optional(),
+  cursor: z.string().max(MAX_CURSOR_LENGTH).nullable().optional(),
   ttlMs: z.number().int().positive().nullable().optional(),
 });
 const unsubscribeParams = z.looseObject({

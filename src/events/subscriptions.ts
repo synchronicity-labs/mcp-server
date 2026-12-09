@@ -344,12 +344,17 @@ export class EventsService {
    * running, so a restart before the first delivery still announces those jobs.
    */
   async #prime(subscription: Subscription): Promise<void> {
+    // Holds the same lock as a poll, so the timer never reads alongside it.
+    if (subscription.polling) return;
+    subscription.polling = true;
     try {
       const api = this.#apiFor(subscription.token, subscription.organizationId);
       const listed = await subscription.kind.list(api, subscription.arguments);
       subscription.state = observe(subscription.state, listed).state;
     } catch {
       // The first poll primes it instead; the cursor says it has not been primed.
+    } finally {
+      subscription.polling = false;
     }
   }
 

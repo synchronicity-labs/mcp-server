@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import { ApiRequestError, type HttpClient } from '../http-client.js';
-import type { Watched } from './watch-state.js';
+import { MAX_LISTED, type Watched } from './watch-state.js';
 
 /**
  * One event the server publishes: its events/list entry, the arguments a subscription
@@ -37,7 +37,7 @@ export async function readOrGone(api: HttpClient, path: string): Promise<unknown
 }
 
 export const PAGE_SIZE = 50;
-const MAX_PAGES = 5;
+const MAX_PAGES = MAX_LISTED / PAGE_SIZE;
 
 /**
  * Pages of a newest-first list, following `nextCursor` until a page ends before `since`,

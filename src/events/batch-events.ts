@@ -10,7 +10,7 @@ import { clip, type EventKind, PAGE_SIZE, readOrGone } from './event-kind.js';
 
 export const BATCH_COMPLETED = 'batch.completed';
 
-const BATCH_ID_PATTERN = '^[A-Za-z0-9_-]{1,100}$';
+const BATCH_ID_PATTERN = '^[A-Za-z0-9_-]{1,64}$';
 
 export const BATCH_COMPLETED_DEFINITION = {
   name: BATCH_COMPLETED,

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiRequestError, type HttpClient } from '../http-client.js';
 import type { GenerationSnapshot } from './generation-events.js';
 import { EventsService, type SubscribeRequest, subscriptionId } from './subscriptions.js';
+import { decodeCursor } from './watch-state.js';
 import { signatureHeader, type WebhookTransport } from './webhook-delivery.js';
 
 const SECRET = `whsec_${Buffer.alloc(32, 1).toString('base64')}`;
@@ -443,5 +444,62 @@ describe('EventsService', () => {
     );
     expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
     expect(h.service.size).toBe(10);
+  });
+
+  it('sends cursors it accepts back, even when one read finishes over a hundred jobs', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    for (let n = 600; n < 702; n += 1) h.put(n, 'COMPLETED', 1_000 + n);
+    await h.advance();
+    expect(h.deliveries).toHaveLength(102);
+    const firstCursor = nth(h.deliveries, 0).body.cursor as string;
+    expect(decodeCursor(firstCursor)?.pending).toHaveLength(101);
+
+    // A restart right after the first delivery announces the other 101.
+    const after = harness();
+    for (let n = 600; n < 702; n += 1) after.put(n, 'COMPLETED', 1_000 + n);
+    const resumed = await after.service.subscribe(after.request({ cursor: firstCursor }));
+    expect(resumed.truncated).toBe(false);
+    for (let poll = 0; poll < 12; poll += 1) await after.advance();
+    expect(after.deliveries).toHaveLength(101);
+  });
+
+  it('never polls while subscribe is still doing the first read', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    const service = new EventsService({
+      baseUrl: 'https://api.example',
+      transport: async ({ body }) => {
+        const parsed = JSON.parse(body) as { challenge?: string };
+        return { status: 200, body: JSON.stringify({ challenge: parsed.challenge }) };
+      },
+      apiFor: () => ({
+        async request() {
+          reads += 1;
+          await gate;
+          return [];
+        },
+      }),
+      now: () => T0,
+    });
+    const subscribing = service.subscribe({
+      owner: 'owner-1',
+      token: 'token-1',
+      name: 'generation.completed',
+      arguments: {},
+      url: URL_A,
+      secret: SECRET,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const ticking = service.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(reads).toBe(1);
+    release();
+    await ticking;
+    expect((await subscribing).cursor).toBeDefined();
   });
 });
