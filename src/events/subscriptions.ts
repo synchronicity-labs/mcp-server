@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ApiRequestError, createHttpClient, type HttpClient } from '../http-client.js';
+import { ORGANIZATION_HEADER } from '../organization-selection.js';
 import type { EventKind } from './event-kind.js';
 import { EVENT_KINDS } from './kinds.js';
 import {
@@ -10,6 +11,7 @@ import {
   settle,
   type Watched,
   type WatchState,
+  withUndelivered,
 } from './watch-state.js';
 import {
   publicHttpsTransport,
@@ -49,6 +51,8 @@ export type SubscribeRequest = {
   token: string;
   /** Unix seconds, from the verified token. */
   tokenExpiresAt?: number;
+  /** The organization the conversation chose (organizations_select), if not the default. */
+  organizationId?: string;
   name: string;
   /** Already checked against the event's argument schema. */
   arguments: Record<string, unknown>;
@@ -69,6 +73,7 @@ type Subscription = {
   id: string;
   owner: string;
   token: string;
+  organizationId?: string;
   name: string;
   kind: EventKind;
   arguments: Record<string, unknown>;
@@ -96,8 +101,8 @@ export class SubscribeError extends Error {
 export type EventsServiceOptions = {
   baseUrl: string;
   transport?: WebhookTransport;
-  /** Reads the API as one user; replaced in tests. */
-  apiFor?: (token: string) => HttpClient;
+  /** Reads the API as one user, in one organization; replaced in tests. */
+  apiFor?: (token: string, organizationId?: string) => HttpClient;
   log?: (event: string, details: Record<string, unknown>) => void;
   now?: () => number;
   /** Waits between delivery attempts; replaced in tests. */
@@ -141,7 +146,7 @@ export class EventsService {
   readonly #subscriptions = new Map<string, Subscription>();
   readonly #verified = new Map<string, number>();
   readonly #transport: WebhookTransport;
-  readonly #apiFor: (token: string) => HttpClient;
+  readonly #apiFor: NonNullable<EventsServiceOptions['apiFor']>;
   readonly #log: NonNullable<EventsServiceOptions['log']>;
   readonly #now: () => number;
   readonly #sleep: (ms: number) => Promise<void>;
@@ -151,7 +156,12 @@ export class EventsService {
     this.#transport = options.transport ?? publicHttpsTransport;
     this.#apiFor =
       options.apiFor ??
-      ((token) => createHttpClient(options.baseUrl, { Authorization: `Bearer ${token}` }));
+      ((token, organizationId) =>
+        // Polls run outside any request, so the chosen organization goes in by hand.
+        createHttpClient(options.baseUrl, {
+          Authorization: `Bearer ${token}`,
+          ...(organizationId ? { [ORGANIZATION_HEADER]: organizationId } : {}),
+        }));
     this.#log = options.log ?? (() => {});
     this.#now = options.now ?? Date.now;
     this.#sleep =
@@ -177,9 +187,11 @@ export class EventsService {
     const kind = EVENT_KINDS.get(request.name);
     if (!kind) throw new SubscribeError(`Unknown event: ${request.name}`, 'invalid');
     const id = subscriptionId(request.owner, request.url, request.name, request.arguments);
+    if (!this.#subscriptions.has(id)) this.#assertRoom(request.owner);
+    await this.#verify(request, id);
+    // Read again after the await: a concurrent subscribe may have added one meanwhile.
     const existing = this.#subscriptions.get(id);
     if (!existing) this.#assertRoom(request.owner);
-    await this.#verify(request, id);
     const now = this.#now();
     const refreshBefore = now + this.#ttl(request, now);
     let truncated = false;
@@ -193,6 +205,7 @@ export class EventsService {
       id,
       owner: request.owner,
       token: request.token,
+      organizationId: request.organizationId,
       name: request.name,
       kind,
       arguments: request.arguments,
@@ -207,6 +220,7 @@ export class EventsService {
     // A refresh updates in place, so a poll already running keeps writing to this record.
     if (existing) {
       existing.token = request.token;
+      existing.organizationId = request.organizationId;
       // Keep the previous secret for one refresh, so events in flight still verify.
       existing.secrets = [
         request.secret,
@@ -216,11 +230,12 @@ export class EventsService {
       existing.paused = false;
     }
     this.#subscriptions.set(id, subscription);
+    if (!subscription.state.primed) await this.#prime(subscription);
     this.#log('mcp_event_subscribed', { subscriptionId: id, refreshed: !!existing, truncated });
     return {
       id,
       refreshBefore: new Date(refreshBefore).toISOString(),
-      cursor: encodeCursor(state),
+      cursor: encodeCursor(subscription.state),
       truncated,
     };
   }
@@ -324,23 +339,41 @@ export class EventsService {
     }
   }
 
-  async #read(subscription: Subscription): Promise<void> {
-    const api = this.#apiFor(subscription.token);
-    const { kind } = subscription;
-    const listed = kind.single(subscription.arguments)
-      ? []
-      : await kind.list(api, subscription.arguments);
-    const observed = observe(subscription.state, listed);
-    subscription.state = observed.state;
-    for (const job of observed.announce) await this.#deliver(subscription, job);
-    for (const id of observed.toRead.slice(0, MAX_INDIVIDUAL_READS)) {
-      const settled = settle(subscription.state, id, await kind.read(api, id));
-      subscription.state = settled.state;
-      if (settled.announce) await this.#deliver(subscription, settled.announce);
+  /**
+   * The first read, before subscribe answers: its cursor then already lists what was
+   * running, so a restart before the first delivery still announces those jobs.
+   */
+  async #prime(subscription: Subscription): Promise<void> {
+    try {
+      const api = this.#apiFor(subscription.token, subscription.organizationId);
+      const listed = await subscription.kind.list(api, subscription.arguments);
+      subscription.state = observe(subscription.state, listed).state;
+    } catch {
+      // The first poll primes it instead; the cursor says it has not been primed.
     }
   }
 
-  async #deliver(subscription: Subscription, job: Watched): Promise<void> {
+  async #read(subscription: Subscription): Promise<void> {
+    const api = this.#apiFor(subscription.token, subscription.organizationId);
+    const { kind, arguments: args } = subscription;
+    const since = subscription.state.primed ? Date.parse(subscription.state.since) : undefined;
+    const listed = kind.single(args) ? [] : await kind.list(api, args, since);
+    const observed = observe(subscription.state, listed);
+    subscription.state = observed.state;
+    const { announce } = observed;
+    for (const [index, job] of announce.entries()) {
+      const later = announce.slice(index + 1).map((next) => next.id);
+      await this.#deliver(subscription, job, withUndelivered(subscription.state, later));
+    }
+    for (const id of observed.toRead.slice(0, MAX_INDIVIDUAL_READS)) {
+      const settled = settle(subscription.state, id, await kind.read(api, id, args));
+      subscription.state = settled.state;
+      if (settled.announce) await this.#deliver(subscription, settled.announce, settled.state);
+    }
+  }
+
+  /** `cursor` is the state to hand ChatGPT with this event: only what is sent counts. */
+  async #deliver(subscription: Subscription, job: Watched, cursor: WatchState): Promise<void> {
     const data = subscription.kind.data(job);
     const id = eventId(subscription.id, job, data.status);
     const body = JSON.stringify({
@@ -348,7 +381,7 @@ export class EventsService {
       name: subscription.name,
       timestamp: new Date(this.#now()).toISOString(),
       data,
-      cursor: encodeCursor(subscription.state),
+      cursor: encodeCursor(cursor),
     });
     for (let attempt = 0; ; attempt += 1) {
       // Unsubscribed or replaced while retrying: stop.

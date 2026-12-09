@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { HttpClient } from '../http-client.js';
 import { jobStatus } from '../tools/job-status.js';
-import { clip, type EventKind, readOrGone } from './event-kind.js';
+import { clip, type EventKind, PAGE_SIZE, readOrGone } from './event-kind.js';
 
 /**
  * The `batch.completed` event: a batch of generations (batches_create) finished. Batches
@@ -85,8 +85,14 @@ export const batchEvents: EventKind<BatchEventArguments, BatchSnapshot> = {
   arguments: batchEventArguments,
   argumentsHint: 'batch_id',
   single: (args) => args.batch_id,
-  async list(api: HttpClient) {
-    const listed = await api.request('get', '/v2/batch', { query: { limit: '50' } });
+  async list(api: HttpClient, _args, since) {
+    // created_after does the paging back: every batch since the last read, in one page.
+    const listed = await api.request('get', '/v2/batch', {
+      query: {
+        limit: String(PAGE_SIZE),
+        ...(since === undefined ? {} : { created_after: new Date(since).toISOString() }),
+      },
+    });
     return Array.isArray(listed)
       ? listed.map(snapshot).filter((batch): batch is BatchSnapshot => batch !== undefined)
       : [];

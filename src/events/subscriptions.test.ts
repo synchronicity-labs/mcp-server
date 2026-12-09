@@ -32,6 +32,8 @@ function harness(options: { status?: () => number } = {}) {
   const deliveries: Delivery[] = [];
   const verifications: string[] = [];
   const tokens: string[] = [];
+  const organizations: (string | undefined)[] = [];
+  const cursors: (string | undefined)[] = [];
   let refuse: number | undefined;
   const transport: WebhookTransport = async ({ headers: sent, body }) => {
     const headers = sent as Headers;
@@ -43,15 +45,20 @@ function harness(options: { status?: () => number } = {}) {
     deliveries.push({ headers, body: parsed, raw: body });
     return { status: options.status?.() ?? 200, body: '' };
   };
-  const apiFor = (token: string): HttpClient => ({
+  const apiFor = (token: string, organization?: string): HttpClient => ({
     async request(_method, path, request) {
       tokens.push(token);
+      organizations.push(organization);
       if (refuse) throw new ApiRequestError('refused', refuse);
       if (path === '/v2/generations') {
         const project = request?.query?.projectId;
-        return [...generations.values()]
+        const after = request?.query?.cursor;
+        cursors.push(after);
+        const sorted = [...generations.values()]
           .filter((g) => !project || g.projectId === project)
           .sort((a, b) => Date.parse(b.createdAt ?? '') - Date.parse(a.createdAt ?? ''));
+        const start = after ? sorted.findIndex((g) => g.id === after) + 1 : 0;
+        return sorted.slice(start, start + Number(request?.query?.limit ?? 50));
       }
       if (path === '/v2/batch') return [...batches.values()];
       if (path.startsWith('/v2/batch/')) {
@@ -116,6 +123,8 @@ function harness(options: { status?: () => number } = {}) {
     deliveries,
     verifications,
     tokens,
+    organizations,
+    cursors,
     refuse: (status?: number) => {
       refuse = status;
     },
@@ -167,6 +176,7 @@ describe('EventsService', () => {
     const h = harness();
     const first = await h.service.subscribe(h.request());
     const again = await h.service.subscribe(h.request({ token: 'token-2', secret: NEW_SECRET }));
+    const readsBefore = h.tokens.length;
     expect(again.id).toBe(first.id);
     expect(h.service.size).toBe(1);
     expect(h.verifications).toHaveLength(1);
@@ -175,7 +185,7 @@ describe('EventsService', () => {
     await h.service.tick();
     h.put(3, 'FAILED', 1_000, { error: 'No face detected', errorCode: 'no_face' });
     await h.advance();
-    expect(h.tokens.every((token) => token === 'token-2')).toBe(true);
+    expect(h.tokens.slice(readsBefore).every((token) => token === 'token-2')).toBe(true);
     // During the rotation overlap both secrets sign.
     expect(nth(h.deliveries, 0).headers['webhook-signature'].split(' ')).toHaveLength(2);
     expect(nth(h.deliveries, 0).body.data).toMatchObject({
@@ -344,5 +354,94 @@ describe('EventsService', () => {
       ['generation.completed', 'COMPLETED'],
     ]);
     expect(h.service.size).toBe(2);
+  });
+
+  it('answers subscribe with a cursor that already lists what is running', async () => {
+    const before = harness();
+    before.put(30, 'PROCESSING', -60_000);
+    const { cursor } = await before.service.subscribe(before.request());
+
+    const after = harness();
+    after.put(30, 'COMPLETED', -60_000);
+    await after.service.subscribe(after.request({ cursor }));
+    await after.service.tick();
+    expect(
+      after.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toEqual([id(30)]);
+  });
+
+  it('keeps later announcements pending in each delivered cursor', async () => {
+    const h = harness();
+    h.put(31, 'PROCESSING', -60_000);
+    h.put(32, 'PROCESSING', -50_000);
+    await h.service.subscribe(h.request());
+    h.put(31, 'COMPLETED', -60_000);
+    h.put(32, 'COMPLETED', -50_000);
+    await h.service.tick();
+    expect(h.deliveries).toHaveLength(2);
+    const firstCursor = nth(h.deliveries, 0).body.cursor as string;
+    const second = (nth(h.deliveries, 1).body.data as { generation_id: string }).generation_id;
+
+    // A restart after only the first delivery: the second is announced again.
+    const after = harness();
+    after.put(31, 'COMPLETED', -60_000);
+    after.put(32, 'COMPLETED', -50_000);
+    await after.service.subscribe(after.request({ cursor: firstCursor }));
+    await after.service.tick();
+    expect(
+      after.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toEqual([second]);
+  });
+
+  it('pages back when more generations than one page started between reads', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    for (let n = 100; n < 160; n += 1) h.put(n, 'COMPLETED', 1_000 + n);
+    await h.advance();
+    expect(h.deliveries).toHaveLength(60);
+    expect(h.cursors.filter(Boolean)).toHaveLength(1);
+  });
+
+  it('polls in the organization the conversation chose', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request({ organizationId: 'org-2' }));
+    await h.service.tick();
+    expect(h.organizations.every((organization) => organization === 'org-2')).toBe(true);
+  });
+
+  it('holds a project filter for a named generation too', async () => {
+    const h = harness();
+    h.put(40, 'COMPLETED', 0, { projectId: id(101) });
+    await h.service.subscribe(
+      h.request({ arguments: { generation_id: id(40), project_id: id(100) } }),
+    );
+    await h.service.tick();
+    expect(h.deliveries).toEqual([]);
+  });
+
+  it('reads every pending generation in turn, not only the first ten', async () => {
+    const h = harness();
+    for (let n = 200; n < 212; n += 1) h.put(n, 'PROCESSING', -600_000 + n);
+    await h.service.subscribe(h.request());
+    // More newer work than the five pages a poll reads pushes all twelve out of the list.
+    for (let n = 300; n < 570; n += 1) h.put(n, 'PROCESSING', 1_000 + n);
+    await h.service.tick();
+    h.put(211, 'COMPLETED', -600_000 + 211);
+    for (let poll = 0; poll < 3; poll += 1) await h.advance();
+    expect(
+      h.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toContain(id(211));
+  });
+
+  it('does not let concurrent subscribes pass the per-account limit', async () => {
+    const h = harness();
+    const results = await Promise.allSettled(
+      Array.from({ length: 11 }, (_, n) =>
+        h.service.subscribe(h.request({ arguments: { generation_id: id(500 + n) } })),
+      ),
+    );
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    expect(h.service.size).toBe(10);
   });
 });

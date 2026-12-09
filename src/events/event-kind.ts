@@ -13,10 +13,13 @@ export type EventKind<Args = Record<string, unknown>, Job extends Watched = Watc
   argumentsHint: string;
   /** The one job a subscription names, if it names one. */
   single: (args: Args) => string | undefined;
-  /** The newest jobs, newest first. */
-  list: (api: HttpClient, args: Args) => Promise<Job[]>;
-  /** One job, or undefined when it no longer exists. */
-  read: (api: HttpClient, id: string) => Promise<Job | undefined>;
+  /**
+   * The newest jobs, newest first: back to `since` (epoch ms) when set, so a burst of more
+   * than one page between reads is not missed; one page on the first read.
+   */
+  list: (api: HttpClient, args: Args, since?: number) => Promise<Job[]>;
+  /** One job, or undefined when it no longer exists or no longer matches the arguments. */
+  read: (api: HttpClient, id: string, args: Args) => Promise<Job | undefined>;
   data: (job: Job) => { status: string } & Record<string, unknown>;
 };
 
@@ -31,4 +34,29 @@ export async function readOrGone(api: HttpClient, path: string): Promise<unknown
     if (error instanceof ApiRequestError && error.status === 404) return undefined;
     throw error;
   }
+}
+
+export const PAGE_SIZE = 50;
+const MAX_PAGES = 5;
+
+/**
+ * Pages of a newest-first list, following `nextCursor` until a page ends before `since`,
+ * comes back short, or MAX_PAGES is reached. Without `since`, one page.
+ */
+export async function pageBack<Job extends Watched>(
+  fetchPage: (cursor?: string) => Promise<Job[]>,
+  since?: number,
+): Promise<Job[]> {
+  const jobs: Job[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const batch = await fetchPage(cursor);
+    jobs.push(...batch);
+    const last = batch.at(-1);
+    if (since === undefined || !last || batch.length < PAGE_SIZE) break;
+    const created = last.createdAt ? Date.parse(last.createdAt) : Number.NaN;
+    if (!Number.isFinite(created) || created < since) break;
+    cursor = last.id;
+  }
+  return jobs;
 }

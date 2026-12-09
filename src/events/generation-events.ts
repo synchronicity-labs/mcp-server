@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { jobStatus } from '../tools/job-status.js';
-import { clip, type EventKind, readOrGone } from './event-kind.js';
+import { clip, type EventKind, PAGE_SIZE, pageBack, readOrGone } from './event-kind.js';
 
 /**
  * The `generation.completed` event: what events/list publishes, the subscription
@@ -72,6 +72,8 @@ export type GenerationSnapshot = {
   createdAt?: string;
   model?: string | null;
   projectId?: string | null;
+  /** The list and the single read have named the output differently; read both. */
+  outputMediaUrl?: string | null;
   outputUrl?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -95,7 +97,8 @@ export function eventData(generation: GenerationSnapshot): GenerationEventData {
     status,
     model: clip(generation.model, 100),
     project_id: clip(generation.projectId, 100),
-    output_url: status === 'COMPLETED' ? clip(generation.outputUrl, 4096) : null,
+    output_url:
+      status === 'COMPLETED' ? clip(generation.outputMediaUrl ?? generation.outputUrl, 4096) : null,
     error: status === 'COMPLETED' ? null : clip(generation.error, 2000),
     error_code: clip(generation.errorCode, 200),
     created_at: clip(generation.createdAt, 64),
@@ -107,15 +110,24 @@ export const generationEvents: EventKind<GenerationEventArguments, GenerationSna
   arguments: generationEventArguments,
   argumentsHint: 'project_id and generation_id (UUIDs)',
   single: (args) => args.generation_id,
-  async list(api, args) {
-    const listed = await api.request('get', '/v2/generations', {
-      query: { limit: '50', ...(args.project_id ? { projectId: args.project_id } : {}) },
-    });
-    return Array.isArray(listed) ? (listed as GenerationSnapshot[]) : [];
+  list: (api, args, since) =>
+    pageBack(async (cursor) => {
+      const listed = await api.request('get', '/v2/generations', {
+        query: {
+          limit: String(PAGE_SIZE),
+          ...(cursor ? { cursor } : {}),
+          ...(args.project_id ? { projectId: args.project_id } : {}),
+        },
+      });
+      return Array.isArray(listed) ? (listed as GenerationSnapshot[]) : [];
+    }, since),
+  async read(api, id, args) {
+    const generation = (await readOrGone(api, `/v2/generate/${encodeURIComponent(id)}`)) as
+      | GenerationSnapshot
+      | undefined;
+    // A project filter holds for a named generation too.
+    if (generation && args.project_id && generation.projectId !== args.project_id) return undefined;
+    return generation;
   },
-  read: (api, id) =>
-    readOrGone(api, `/v2/generate/${encodeURIComponent(id)}`) as Promise<
-      GenerationSnapshot | undefined
-    >,
   data: eventData,
 };

@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { getAuthOwner, getAuthToken } from '../auth/async-context.js';
+import { chosenOrganization } from '../organization-selection.js';
 import { EVENT_KINDS } from './kinds.js';
 import { type EventsService, SubscribeError } from './subscriptions.js';
 import { secretKey, validCallbackUrl } from './webhook-delivery.js';
@@ -88,6 +89,7 @@ export function registerEventHandlers(server: McpServer, events: EventsService):
           owner,
           token,
           tokenExpiresAt: ctx.http?.authInfo?.expiresAt,
+          organizationId: chosenOrganization()?.id,
           name: params.name,
           arguments: args,
           url,

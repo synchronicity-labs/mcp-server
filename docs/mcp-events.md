@@ -54,16 +54,21 @@ The API's own generation webhooks are signed with the organization's secret, whi
 server does not hold. So each subscription polls the API every 15 seconds with the
 access token from its latest `events/subscribe` call:
 
-- `GET /v2/generations?limit=50` (with `projectId` when filtered). The first read records
-  what is already running. Each later read announces generations that were running and
-  have since finished, plus generations created after the subscription that already
-  finished.
-- Pending generations missing from that page are read one by one with
-  `GET /v2/generate/{id}` (up to 10 per poll).
+- `GET /v2/generations?limit=50` (with `projectId` when filtered). Subscribe itself does
+  the first read, so its cursor already lists what was running. Each later read pages back
+  (`cursor`, up to 5 pages) to the last read, and announces generations that were running
+  and have since finished, plus generations created since then that already finished.
+- Pending generations missing from those pages are read one by one with
+  `GET /v2/generate/{id}`, 10 per poll. A still-running one moves to the back of the
+  queue, so every pending generation takes its turn.
 - A `generation_id` subscription reads only that generation, and announces it even if it
-  had already finished when the subscription started.
-- `batch.completed` works the same way with `GET /v2/batch?limit=50` and
-  `GET /v2/batch/{id}`, and `batch_id` behaves like `generation_id`.
+  had already finished when the subscription started. With `project_id` as well, a
+  generation in another project is never announced.
+- Polls send the organization the conversation chose with `organizations_select`, as
+  tool calls do; without a choice, the token's own organization.
+- `batch.completed` works the same way with `GET /v2/batch?limit=50` (with
+  `created_after` the last read instead of paging) and `GET /v2/batch/{id}`, and
+  `batch_id` behaves like `generation_id`.
 
 Each event is an `EventKind` (`src/events/event-kind.ts`): its definition, argument
 schema, list and single reads, and payload. `src/events/kinds.ts` lists them. The
@@ -77,8 +82,10 @@ A subscription with no refresh for 10 minutes after `refreshBefore` is dropped.
 ## Restarts and the cursor
 
 Subscriptions are held in memory, like sessions (one replica; see `AGENTS.md`). The cursor
-is the whole watch state: a watermark, the generations still running, and recent
-announcements. It is returned from `events/subscribe` and sent with every delivery. After
+is the whole watch state: a watermark, the jobs still running, recent announcements,
+and whether the first read has run. It is returned from `events/subscribe` and sent with
+every delivery. When one read finishes several jobs, each delivery's cursor still lists
+the ones not yet sent as pending, so a restart between them announces those again. After
 a restart, ChatGPT's next refresh sends it back, and generations that finished while the
 server was down are announced. A cursor the server cannot read comes back as
 `truncated: true`, and watching starts fresh.

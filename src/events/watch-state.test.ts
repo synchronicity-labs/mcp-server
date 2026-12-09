@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { eventData, type GenerationSnapshot } from './generation-events.js';
-import { decodeCursor, encodeCursor, initialState, observe, settle } from './watch-state.js';
+import {
+  decodeCursor,
+  encodeCursor,
+  initialState,
+  observe,
+  settle,
+  withUndelivered,
+} from './watch-state.js';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const T0 = Date.parse('2026-12-09T12:00:00.000Z');
@@ -62,7 +69,8 @@ describe('settle', () => {
     const gone = settle(finished.state, id(2), undefined);
     expect(gone.announce).toBeUndefined();
     expect(gone.state.pending).toEqual([]);
-    expect(settle(state, id(1), gen(1, 'PROCESSING', 0)).state).toBe(state);
+    // Still running: it goes to the back, so the next pending one is read first next time.
+    expect(settle(state, id(1), gen(1, 'PROCESSING', 0)).state.pending).toEqual([id(2), id(1)]);
   });
 });
 
@@ -95,10 +103,31 @@ describe('eventData', () => {
       error: 'No face detected',
       error_code: 'no_face_detected',
     });
+    // The list names the output outputMediaUrl.
+    expect(
+      eventData({ id: id(3), status: 'COMPLETED', outputMediaUrl: 'https://cdn.example/3.mp4' }),
+    ).toMatchObject({ output_url: 'https://cdn.example/3.mp4' });
     expect(eventData(gen(2, 'COMPLETED', 0))).toMatchObject({
       status: 'COMPLETED',
       output_url: 'https://cdn.example/2.mp4',
       error: null,
     });
+  });
+});
+
+describe('withUndelivered', () => {
+  it('keeps announcements not yet sent pending in the cursor', () => {
+    const state = { since: at(0), pending: [id(1)], announced: [id(2), id(3)], primed: true };
+    expect(withUndelivered(state, [id(3)])).toEqual({
+      since: at(0),
+      pending: [id(1), id(3)],
+      announced: [id(2)],
+      primed: true,
+    });
+    expect(withUndelivered(state, [])).toBe(state);
+  });
+
+  it('carries whether the first read ran', () => {
+    expect(decodeCursor(encodeCursor(initialState(T0)))?.primed).toBe(false);
   });
 });

@@ -45,11 +45,13 @@ const cursorSchema = z.object({
   s: z.iso.datetime({ offset: true }),
   p: z.array(jobId).max(MAX_PENDING),
   a: z.array(jobId).max(MAX_ANNOUNCED),
+  /** Whether the first read has run; absent means it has. */
+  f: z.boolean().optional(),
 });
 
 export function encodeCursor(state: WatchState): string {
   return Buffer.from(
-    JSON.stringify({ v: 1, s: state.since, p: state.pending, a: state.announced }),
+    JSON.stringify({ v: 1, s: state.since, p: state.pending, a: state.announced, f: state.primed }),
   ).toString('base64url');
 }
 
@@ -61,7 +63,12 @@ export function decodeCursor(cursor: string): WatchState | undefined {
       JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')),
     );
     if (!parsed.success) return undefined;
-    return { since: parsed.data.s, pending: parsed.data.p, announced: parsed.data.a, primed: true };
+    return {
+      since: parsed.data.s,
+      pending: parsed.data.p,
+      announced: parsed.data.a,
+      primed: parsed.data.f ?? true,
+    };
   } catch {
     return undefined;
   }
@@ -126,11 +133,28 @@ export function settle<T extends Watched>(
   id: string,
   generation: T | undefined,
 ): { announce?: T; state: WatchState } {
-  if (generation && !isFinished(generation)) return { state };
+  // Still running: move it to the back, so every pending job takes its turn to be read.
+  if (generation && !isFinished(generation)) {
+    return { state: { ...state, pending: [...state.pending.filter((p) => p !== id), id] } };
+  }
   const next = { ...state, pending: state.pending.filter((pendingId) => pendingId !== id) };
   if (!generation) return { state: next };
   return {
     announce: generation,
     state: { ...next, announced: [...next.announced, id].slice(-MAX_ANNOUNCED) },
+  };
+}
+
+/**
+ * The state to send with one of several announcements from the same read: the ones not
+ * yet sent stay pending, so a restart between deliveries announces them again.
+ */
+export function withUndelivered(state: WatchState, ids: readonly string[]): WatchState {
+  if (ids.length === 0) return state;
+  const later = new Set(ids);
+  return {
+    ...state,
+    pending: [...state.pending.filter((id) => !later.has(id)), ...ids],
+    announced: state.announced.filter((id) => !later.has(id)),
   };
 }
