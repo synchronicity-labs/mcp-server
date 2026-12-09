@@ -1,13 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  decodeCursor,
-  encodeCursor,
-  eventData,
-  type GenerationSnapshot,
-  initialState,
-  observe,
-  settle,
-} from './generation-events.js';
+import { eventData, type GenerationSnapshot } from './generation-events.js';
+import { decodeCursor, encodeCursor, initialState, observe, settle } from './watch-state.js';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const T0 = Date.parse('2026-12-09T12:00:00.000Z');
@@ -80,7 +73,7 @@ describe('cursor', () => {
     expect(decodeCursor('not-a-cursor')).toBeUndefined();
     expect(
       decodeCursor(
-        Buffer.from(JSON.stringify({ v: 1, s: at(0), p: ['x'], a: [] })).toString('base64url'),
+        Buffer.from(JSON.stringify({ v: 1, s: at(0), p: ['<x>'], a: [] })).toString('base64url'),
       ),
     ).toBeUndefined();
   });

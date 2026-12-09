@@ -1,17 +1,16 @@
 import { createHash } from 'node:crypto';
 import { ApiRequestError, createHttpClient, type HttpClient } from '../http-client.js';
+import type { EventKind } from './event-kind.js';
+import { EVENT_KINDS } from './kinds.js';
 import {
   decodeCursor,
   encodeCursor,
-  eventData,
-  GENERATION_COMPLETED,
-  type GenerationEventArguments,
-  type GenerationSnapshot,
   initialState,
   observe,
   settle,
+  type Watched,
   type WatchState,
-} from './generation-events.js';
+} from './watch-state.js';
 import {
   publicHttpsTransport,
   sendWebhook,
@@ -22,7 +21,7 @@ import {
 
 /**
  * The subscriptions ChatGPT holds through events/subscribe, and the loop that watches each
- * one's generations and delivers `generation.completed`. Process-local like hosted
+ * one's jobs (generations or batches, see kinds.ts) and delivers the event when one finishes. Process-local like hosted
  * sessions (one replica, see AGENTS.md): a restart forgets them, and ChatGPT's next refresh
  * restores each from its cursor, which carries everything still pending.
  *
@@ -43,7 +42,6 @@ const VERIFIED_FOR_MS = 6 * 60 * 60_000;
 const MAX_PER_OWNER = 10;
 const MAX_SUBSCRIPTIONS = 2_000;
 const MAX_INDIVIDUAL_READS = 10;
-const LIST_LIMIT = '50';
 const RETRY_DELAYS_MS = [1_000, 5_000, 30_000];
 
 export type SubscribeRequest = {
@@ -52,7 +50,8 @@ export type SubscribeRequest = {
   /** Unix seconds, from the verified token. */
   tokenExpiresAt?: number;
   name: string;
-  arguments: GenerationEventArguments;
+  /** Already checked against the event's argument schema. */
+  arguments: Record<string, unknown>;
   url: string;
   secret: string;
   cursor?: string | null;
@@ -71,7 +70,8 @@ type Subscription = {
   owner: string;
   token: string;
   name: string;
-  arguments: GenerationEventArguments;
+  kind: EventKind;
+  arguments: Record<string, unknown>;
   url: string;
   /** Newest first; two during a rotation overlap. */
   secrets: string[];
@@ -121,7 +121,7 @@ export function subscriptionId(
   owner: string,
   url: string,
   name: string,
-  args: GenerationEventArguments,
+  args: Record<string, unknown>,
 ): string {
   const digest = createHash('sha256')
     .update(JSON.stringify([owner, url, name, canonical(args)]))
@@ -129,10 +129,10 @@ export function subscriptionId(
   return `sub_${digest.slice(0, 32)}`;
 }
 
-/** The same generation and outcome is the same event, across retries and restarts. */
-function eventId(subscription: string, generation: GenerationSnapshot, status: string): string {
+/** The same job and outcome is the same event, across retries and restarts. */
+function eventId(subscription: string, job: Watched, status: string): string {
   const digest = createHash('sha256')
-    .update(JSON.stringify([subscription, generation.id, status]))
+    .update(JSON.stringify([subscription, job.id, status]))
     .digest('hex');
   return `evt_${digest.slice(0, 32)}`;
 }
@@ -174,9 +174,8 @@ export class EventsService {
   }
 
   async subscribe(request: SubscribeRequest): Promise<SubscribeResult> {
-    if (request.name !== GENERATION_COMPLETED) {
-      throw new SubscribeError(`Unknown event: ${request.name}`, 'invalid');
-    }
+    const kind = EVENT_KINDS.get(request.name);
+    if (!kind) throw new SubscribeError(`Unknown event: ${request.name}`, 'invalid');
     const id = subscriptionId(request.owner, request.url, request.name, request.arguments);
     const existing = this.#subscriptions.get(id);
     if (!existing) this.#assertRoom(request.owner);
@@ -189,12 +188,13 @@ export class EventsService {
       state = decodeCursor(request.cursor);
       truncated = state === undefined;
     }
-    state ??= this.#firstState(request.arguments, now);
+    state ??= this.#firstState(kind.single(request.arguments), now);
     const subscription: Subscription = existing ?? {
       id,
       owner: request.owner,
       token: request.token,
       name: request.name,
+      kind,
       arguments: request.arguments,
       url: request.url,
       secrets: [request.secret],
@@ -226,7 +226,7 @@ export class EventsService {
   }
 
   /** Idempotent: an unknown subscription is already gone. */
-  unsubscribe(owner: string, name: string, args: GenerationEventArguments, url: string): void {
+  unsubscribe(owner: string, name: string, args: Record<string, unknown>, url: string): void {
     const id = subscriptionId(owner, url, name, args);
     if (this.#subscriptions.delete(id)) this.#log('mcp_event_unsubscribed', { subscriptionId: id });
   }
@@ -294,10 +294,10 @@ export class EventsService {
     return Math.max(MIN_TTL_MS, Math.min(requested, DEFAULT_TTL_MS, tokenLeft));
   }
 
-  #firstState(args: GenerationEventArguments, now: number): WatchState {
+  #firstState(single: string | undefined, now: number): WatchState {
     const state = initialState(now);
-    // One named generation: announce it when it finishes, even if it already has.
-    return args.generation_id ? { ...state, pending: [args.generation_id], primed: true } : state;
+    // One named job: announce it when it finishes, even if it already has.
+    return single ? { ...state, pending: [single], primed: true } : state;
   }
 
   async #poll(subscription: Subscription): Promise<void> {
@@ -326,38 +326,23 @@ export class EventsService {
 
   async #read(subscription: Subscription): Promise<void> {
     const api = this.#apiFor(subscription.token);
-    const { generation_id: generationId, project_id: projectId } = subscription.arguments;
-    const listed = generationId
+    const { kind } = subscription;
+    const listed = kind.single(subscription.arguments)
       ? []
-      : ((await api.request('get', '/v2/generations', {
-          query: { limit: LIST_LIMIT, ...(projectId ? { projectId } : {}) },
-        })) as GenerationSnapshot[]);
-    const observed = observe(subscription.state, Array.isArray(listed) ? listed : []);
+      : await kind.list(api, subscription.arguments);
+    const observed = observe(subscription.state, listed);
     subscription.state = observed.state;
-    for (const generation of observed.announce) await this.#deliver(subscription, generation);
+    for (const job of observed.announce) await this.#deliver(subscription, job);
     for (const id of observed.toRead.slice(0, MAX_INDIVIDUAL_READS)) {
-      const generation = await this.#readOne(api, id);
-      const settled = settle(subscription.state, id, generation);
+      const settled = settle(subscription.state, id, await kind.read(api, id));
       subscription.state = settled.state;
       if (settled.announce) await this.#deliver(subscription, settled.announce);
     }
   }
 
-  async #readOne(api: HttpClient, id: string): Promise<GenerationSnapshot | undefined> {
-    try {
-      return (await api.request(
-        'get',
-        `/v2/generate/${encodeURIComponent(id)}`,
-      )) as GenerationSnapshot;
-    } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 404) return undefined;
-      throw error;
-    }
-  }
-
-  async #deliver(subscription: Subscription, generation: GenerationSnapshot): Promise<void> {
-    const data = eventData(generation);
-    const id = eventId(subscription.id, generation, data.status);
+  async #deliver(subscription: Subscription, job: Watched): Promise<void> {
+    const data = subscription.kind.data(job);
+    const id = eventId(subscription.id, job, data.status);
     const body = JSON.stringify({
       eventId: id,
       name: subscription.name,

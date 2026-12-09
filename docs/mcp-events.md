@@ -1,9 +1,13 @@
-# MCP Events: `generation.completed` for ChatGPT
+# MCP Events: `generation.completed` and `batch.completed` for ChatGPT
 
 ChatGPT can subscribe to events from an MCP server and act on them in a chat
 ([OpenAI: MCP events](https://developers.openai.com/plugins/build/mcp-events)). This server
-publishes one event, `generation.completed`, so a user can say "tell me when my dub is done"
-and ChatGPT picks the result up when it is ready. Without it the user has to ask ChatGPT to
+publishes two events, so a user can say "tell me when my dub is done" and ChatGPT picks
+the result up when it is ready:
+
+- `generation.completed`: one generation (lipsync, dub, talking photo, dialogue edit)
+  finished.
+- `batch.completed`: a batch from `batches_create` finished. Without it the user has to ask ChatGPT to
 check.
 
 ## Turning it on
@@ -20,7 +24,7 @@ selected, and dots.
 
 | Method | What it does here |
 | --- | --- |
-| `events/list` | Returns `generation.completed`, whose arguments are `project_id` and `generation_id` (both optional UUIDs, nothing else) |
+| `events/list` | Returns both events. `generation.completed` takes optional `project_id` and `generation_id` (UUIDs); `batch.completed` takes an optional `batch_id`. Nothing else is accepted |
 | `events/subscribe` | Checks the arguments, the `whsec_` secret (24 to 64 bytes) and the HTTPS callback, verifies the callback with a signed challenge, then stores the subscription |
 | `events/unsubscribe` | Removes the subscription. Idempotent |
 
@@ -40,6 +44,10 @@ replays repeat it.
 `created_at`. A `NO_OP` generation counts as `FAILED`, with its `error_code`, and its
 unchanged input is not reported as an output.
 
+For `batch.completed`, `data` has `batch_id`, `status` (`COMPLETED` or `FAILED`),
+`total_generations`, `success_count`, `failed_count`, `output_url` (the JSONL result file)
+and `created_at`. A `COMPLETED` batch can still contain failed generations.
+
 ## How completion is detected
 
 The API's own generation webhooks are signed with the organization's secret, which this
@@ -54,6 +62,12 @@ access token from its latest `events/subscribe` call:
   `GET /v2/generate/{id}` (up to 10 per poll).
 - A `generation_id` subscription reads only that generation, and announces it even if it
   had already finished when the subscription started.
+- `batch.completed` works the same way with `GET /v2/batch?limit=50` and
+  `GET /v2/batch/{id}`, and `batch_id` behaves like `generation_id`.
+
+Each event is an `EventKind` (`src/events/event-kind.ts`): its definition, argument
+schema, list and single reads, and payload. `src/events/kinds.ts` lists them. The
+watching, cursor and delivery code is shared.
 
 `refreshBefore` is the earliest of one hour, the requested `ttlMs`, and five minutes before
 the access token expires. ChatGPT therefore brings a fresh token before the held one
@@ -88,7 +102,7 @@ Testing checklist, from OpenAI:
 
 1. The `events` capability is advertised and `events/list` returns `generation.completed`.
 2. The event shows on the plugin page next to the tools.
-3. Subscribing from a Work chat reaches `events/subscribe`, verification passes, and
+3. Subscribing to each event from a Work chat reaches `events/subscribe`, verification passes, and
    `mcp_event_subscribed` is logged.
 4. A generation that finishes is delivered (`mcp_event_delivered`), and ChatGPT acts on it.
 5. Stopping monitoring calls `events/unsubscribe` (`mcp_event_unsubscribed`).

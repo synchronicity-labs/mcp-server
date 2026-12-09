@@ -28,6 +28,7 @@ function nth<T>(items: readonly T[], index: number): T {
 function harness(options: { status?: () => number } = {}) {
   let now = T0;
   const generations = new Map<string, GenerationSnapshot>();
+  const batches = new Map<string, Record<string, unknown>>();
   const deliveries: Delivery[] = [];
   const verifications: string[] = [];
   const tokens: string[] = [];
@@ -51,6 +52,12 @@ function harness(options: { status?: () => number } = {}) {
         return [...generations.values()]
           .filter((g) => !project || g.projectId === project)
           .sort((a, b) => Date.parse(b.createdAt ?? '') - Date.parse(a.createdAt ?? ''));
+      }
+      if (path === '/v2/batch') return [...batches.values()];
+      if (path.startsWith('/v2/batch/')) {
+        const batch = batches.get(path.split('/').pop() ?? '');
+        if (!batch) throw new ApiRequestError('not found', 404);
+        return batch;
       }
       const found = generations.get(path.split('/').pop() ?? '');
       if (!found) throw new ApiRequestError('not found', 404);
@@ -78,6 +85,14 @@ function harness(options: { status?: () => number } = {}) {
       outputUrl: status === 'COMPLETED' ? `https://cdn.example/${n}.mp4` : null,
       ...extra,
     });
+  const putBatch = (n: number, status: string, createdOffset = 0) =>
+    batches.set(id(n), {
+      id: id(n),
+      status,
+      created_at: new Date(T0 + createdOffset).toISOString(),
+      metrics: { total_generations: 3, success_count: 2, failed_count: 1, pending_count: 0 },
+      outputUrl: status === 'COMPLETED' ? `https://cdn.example/batch-${n}.jsonl` : '',
+    });
   const request = (overrides: Partial<SubscribeRequest> = {}): SubscribeRequest => ({
     owner: 'owner-1',
     token: 'token-1',
@@ -95,6 +110,7 @@ function harness(options: { status?: () => number } = {}) {
   return {
     service,
     put,
+    putBatch,
     request,
     advance,
     deliveries,
@@ -283,5 +299,50 @@ describe('EventsService', () => {
     await expect(
       h.service.subscribe(h.request({ owner: 'owner-2', arguments: { generation_id: id(99) } })),
     ).resolves.toBeDefined();
+  });
+
+  it('announces a batch that was running when subscribed, with its counts', async () => {
+    const h = harness();
+    h.putBatch(20, 'JOBS_CREATED', -60_000);
+    h.putBatch(21, 'COMPLETED', -600_000);
+    await h.service.subscribe(h.request({ name: 'batch.completed' }));
+    await h.service.tick();
+    expect(h.deliveries).toEqual([]);
+    h.putBatch(20, 'COMPLETED', -60_000);
+    await h.advance();
+    expect(h.deliveries.map((d) => d.body)).toEqual([
+      expect.objectContaining({
+        name: 'batch.completed',
+        data: {
+          batch_id: id(20),
+          status: 'COMPLETED',
+          total_generations: 3,
+          success_count: 2,
+          failed_count: 1,
+          output_url: 'https://cdn.example/batch-20.jsonl',
+          created_at: new Date(T0 - 60_000).toISOString(),
+        },
+      }),
+    ]);
+  });
+
+  it('watches one named batch, and keeps generation and batch subscriptions apart', async () => {
+    const h = harness();
+    h.putBatch(22, 'FAILED', -600_000);
+    h.put(23, 'PROCESSING', 1_000);
+    await h.service.subscribe(
+      h.request({ name: 'batch.completed', arguments: { batch_id: id(22) } }),
+    );
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    h.put(23, 'COMPLETED', 1_000);
+    await h.advance();
+    expect(
+      h.deliveries.map((d) => [d.body.name, (d.body.data as { status: string }).status]),
+    ).toEqual([
+      ['batch.completed', 'FAILED'],
+      ['generation.completed', 'COMPLETED'],
+    ]);
+    expect(h.service.size).toBe(2);
   });
 });

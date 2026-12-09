@@ -54,13 +54,15 @@ describe('MCP Events handlers', () => {
     try {
       expect(capabilities()).toHaveProperty('events');
       const listed = await request('events/list');
-      expect(listed.events).toEqual([
-        expect.objectContaining({
-          name: 'generation.completed',
-          delivery: ['webhook'],
-          inputSchema: expect.objectContaining({ additionalProperties: false }),
-        }),
-      ]);
+      expect(listed.events).toEqual(
+        ['generation.completed', 'batch.completed'].map((name) =>
+          expect.objectContaining({
+            name,
+            delivery: ['webhook'],
+            inputSchema: expect.objectContaining({ additionalProperties: false }),
+          }),
+        ),
+      );
     } finally {
       await close();
     }
@@ -84,6 +86,13 @@ describe('MCP Events handlers', () => {
       await expect(
         subscribe({ url: 'https://chatgpt.example/h', secret: SECRET }, { other: 1 }),
       ).rejects.toThrow(/project_id and generation_id/);
+      await expect(
+        request('events/subscribe', {
+          name: 'batch.completed',
+          arguments: { project_id: 'x' },
+          delivery: { mode: 'webhook', url: 'https://chatgpt.example/h', secret: SECRET },
+        }),
+      ).rejects.toThrow(/use batch_id only/);
       await expect(
         request('events/unsubscribe', {
           name: 'generation.completed',

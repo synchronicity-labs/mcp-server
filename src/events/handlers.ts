@@ -2,11 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { getAuthOwner, getAuthToken } from '../auth/async-context.js';
-import {
-  GENERATION_COMPLETED,
-  GENERATION_COMPLETED_DEFINITION,
-  generationEventArguments,
-} from './generation-events.js';
+import { EVENT_KINDS } from './kinds.js';
 import { type EventsService, SubscribeError } from './subscriptions.js';
 import { secretKey, validCallbackUrl } from './webhook-delivery.js';
 
@@ -53,10 +49,11 @@ function caller(): { owner: string; token: string } {
 }
 
 function eventArguments(name: string, args: Record<string, unknown> | undefined) {
-  if (name !== GENERATION_COMPLETED) throw invalid(`Unknown event: ${name}`);
-  const parsed = generationEventArguments.safeParse(args ?? {});
+  const kind = EVENT_KINDS.get(name);
+  if (!kind) throw invalid(`Unknown event: ${name}`);
+  const parsed = kind.arguments.safeParse(args ?? {});
   if (!parsed.success) {
-    throw invalid(`Invalid arguments for ${name}: use project_id and generation_id (UUIDs) only.`);
+    throw invalid(`Invalid arguments for ${name}: use ${kind.argumentsHint} only.`);
   }
   return parsed.data;
 }
@@ -74,7 +71,7 @@ export function registerEventHandlers(server: McpServer, events: EventsService):
   >[0]);
   server.server.setRequestHandler('events/list', { params: listParams }, () => {
     caller();
-    return { events: [GENERATION_COMPLETED_DEFINITION] };
+    return { events: [...EVENT_KINDS.values()].map((kind) => kind.definition) };
   });
   server.server.setRequestHandler(
     'events/subscribe',
