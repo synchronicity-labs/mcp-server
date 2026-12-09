@@ -240,6 +240,11 @@ export class EventsService {
     };
   }
 
+  /** Writes one structured log line, for refusals the handlers see before subscribe runs. */
+  report(event: string, details: Record<string, unknown>): void {
+    this.#log(event, details);
+  }
+
   /** Idempotent: an unknown subscription is already gone. */
   unsubscribe(owner: string, name: string, args: Record<string, unknown>, url: string): void {
     const id = subscriptionId(owner, url, name, args);

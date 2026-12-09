@@ -72,6 +72,52 @@ describe('MCP Events handlers', () => {
     },
   );
 
+  it('logs each refused subscribe without the secret, and takes null arguments', async () => {
+    const lines: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    const { request, close } = await connect('openai-mcp (codex)', true);
+    try {
+      await expect(
+        request('events/subscribe', {
+          name: 'generation.completed',
+          arguments: null,
+          delivery: {
+            mode: 'webhook',
+            url: 'https://chatgpt.example/h/abc',
+            secret: 'whsec_short',
+          },
+          ttlMs: null,
+        }),
+      ).rejects.toThrow(/delivery.secret/);
+      await expect(
+        request('events/subscribe', { name: 'generation.completed', delivery: { mode: 'push' } }),
+      ).rejects.toThrow(/Invalid events\/subscribe params/);
+      const refused = lines
+        .filter((line) => line.includes('mcp_event_subscribe_refused'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(refused).toEqual([
+        expect.objectContaining({
+          eventName: 'generation.completed',
+          argumentKeys: null,
+          callbackHost: 'chatgpt.example',
+          secretLength: 11,
+          secretPrefix: true,
+          ttlMs: null,
+          message: expect.stringMatching(/delivery.secret/),
+        }),
+        expect.objectContaining({ deliveryMode: 'push', issues: expect.any(Array) }),
+      ]);
+      expect(lines.join('')).not.toContain('whsec_short');
+      expect(lines.join('')).not.toContain('/h/abc');
+    } finally {
+      vi.restoreAllMocks();
+      await close();
+    }
+  });
+
   it('rejects a bad secret or callback before contacting anything', async () => {
     const { request, close } = await connect('openai-mcp', true);
     const subscribe = (delivery: Record<string, unknown>, args: Record<string, unknown> = {}) =>

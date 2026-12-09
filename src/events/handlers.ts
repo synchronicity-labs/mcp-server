@@ -21,7 +21,7 @@ const listParams = z.looseObject({ cursor: z.string().max(1024).optional() });
 const deliveryUrl = z.string().max(2048);
 const subscribeParams = z.looseObject({
   name: z.string().max(200),
-  arguments: z.record(z.string(), z.unknown()).optional(),
+  arguments: z.record(z.string(), z.unknown()).nullable().optional(),
   delivery: z.looseObject({
     mode: z.literal('webhook'),
     url: deliveryUrl,
@@ -32,7 +32,7 @@ const subscribeParams = z.looseObject({
 });
 const unsubscribeParams = z.looseObject({
   name: z.string().max(200),
-  arguments: z.record(z.string(), z.unknown()).optional(),
+  arguments: z.record(z.string(), z.unknown()).nullable().optional(),
   delivery: z.looseObject({ mode: z.literal('webhook'), url: deliveryUrl }),
 });
 
@@ -50,7 +50,7 @@ function caller(): { owner: string; token: string } {
   return { owner, token };
 }
 
-function eventArguments(name: string, args: Record<string, unknown> | undefined) {
+function eventArguments(name: string, args: Record<string, unknown> | null | undefined) {
   const kind = EVENT_KINDS.get(name);
   if (!kind) throw invalid(`Unknown event: ${name}`);
   const parsed = kind.arguments.safeParse(args ?? {});
@@ -77,40 +77,19 @@ export function registerEventHandlers(server: McpServer, events: EventsService):
   });
   server.server.setRequestHandler(
     'events/subscribe',
-    { params: subscribeParams },
-    async (params, ctx) => {
-      const { owner, token } = caller();
-      const args = eventArguments(params.name, params.arguments);
-      const url = callbackUrl(params.delivery.url);
-      if (!secretKey(params.delivery.secret)) {
-        throw invalid('delivery.secret must be whsec_ followed by 24 to 64 base64 bytes.');
-      }
+    // Checked inside, so a refusal of any kind is logged (OpenAI does not show it to us).
+    { params: z.looseObject({}) },
+    async (raw, ctx) => {
       try {
-        return await events.subscribe({
-          owner,
-          token,
-          tokenExpiresAt: ctx.http?.authInfo?.expiresAt,
-          organizationId: chosenOrganization()?.id,
-          name: params.name,
-          arguments: args,
-          url,
-          secret: params.delivery.secret,
-          cursor: params.cursor,
-          ttlMs: params.ttlMs,
-        });
+        return await subscribe(events, subscribeParams.parse(raw), ctx.http?.authInfo?.expiresAt);
       } catch (error) {
-        if (!(error instanceof SubscribeError)) throw error;
-        if (error.kind === 'callback') {
-          throw new ProtocolError(CALLBACK_ENDPOINT_ERROR, error.message, {
-            reason: error.reason,
-          });
-        }
-        throw new ProtocolError(
-          error.kind === 'invalid'
-            ? ProtocolErrorCode.InvalidParams
-            : ProtocolErrorCode.InvalidRequest,
-          error.message,
-        );
+        events.report('mcp_event_subscribe_refused', {
+          ...requestShape(raw),
+          ...refusal(error),
+        });
+        throw error instanceof z.ZodError
+          ? invalid(`Invalid events/subscribe params: ${z.prettifyError(error)}`)
+          : error;
       }
     },
   );
@@ -120,4 +99,95 @@ export function registerEventHandlers(server: McpServer, events: EventsService):
     events.unsubscribe(owner, params.name, args, callbackUrl(params.delivery.url));
     return {};
   });
+}
+
+/** What a refused subscribe asked for, without the secret or the full callback path. */
+function requestShape(raw: Record<string, unknown>): Record<string, unknown> {
+  const delivery = (raw.delivery ?? {}) as Record<string, unknown>;
+  const args = raw.arguments;
+  let callbackHost: string | undefined;
+  try {
+    callbackHost = typeof delivery.url === 'string' ? new URL(delivery.url).host : undefined;
+  } catch {
+    callbackHost = 'unparseable';
+  }
+  const secret = delivery.secret;
+  return {
+    eventName: typeof raw.name === 'string' ? raw.name.slice(0, 200) : typeof raw.name,
+    paramKeys: Object.keys(raw).slice(0, 20),
+    argumentKeys:
+      args && typeof args === 'object'
+        ? Object.keys(args).slice(0, 20)
+        : args === null
+          ? null
+          : typeof args,
+    deliveryKeys: Object.keys(delivery).slice(0, 20),
+    deliveryMode:
+      typeof delivery.mode === 'string' ? delivery.mode.slice(0, 40) : typeof delivery.mode,
+    callbackHost,
+    secretLength: typeof secret === 'string' ? secret.length : typeof secret,
+    secretPrefix: typeof secret === 'string' ? secret.startsWith('whsec_') : false,
+    ttlMs: raw.ttlMs === null || typeof raw.ttlMs === 'number' ? raw.ttlMs : typeof raw.ttlMs,
+    cursorLength:
+      typeof raw.cursor === 'string'
+        ? raw.cursor.length
+        : raw.cursor === null
+          ? null
+          : typeof raw.cursor,
+  };
+}
+
+function refusal(error: unknown): Record<string, unknown> {
+  if (error instanceof z.ZodError) {
+    return {
+      code: ProtocolErrorCode.InvalidParams,
+      issues: error.issues.slice(0, 10).map((issue) => `${issue.path.join('.')}: ${issue.code}`),
+    };
+  }
+  if (error instanceof ProtocolError) {
+    return {
+      code: error.code,
+      message: error.message.slice(0, 300),
+      reason: (error.data as { reason?: unknown } | undefined)?.reason,
+    };
+  }
+  return { message: error instanceof Error ? error.message.slice(0, 300) : String(error) };
+}
+
+async function subscribe(
+  events: EventsService,
+  params: z.infer<typeof subscribeParams>,
+  tokenExpiresAt: number | undefined,
+) {
+  const { owner, token } = caller();
+  const args = eventArguments(params.name, params.arguments);
+  const url = callbackUrl(params.delivery.url);
+  if (!secretKey(params.delivery.secret)) {
+    throw invalid('delivery.secret must be whsec_ followed by 24 to 64 base64 bytes.');
+  }
+  try {
+    return await events.subscribe({
+      owner,
+      token,
+      tokenExpiresAt,
+      organizationId: chosenOrganization()?.id,
+      name: params.name,
+      arguments: args,
+      url,
+      secret: params.delivery.secret,
+      cursor: params.cursor,
+      ttlMs: params.ttlMs,
+    });
+  } catch (error) {
+    if (!(error instanceof SubscribeError)) throw error;
+    if (error.kind === 'callback') {
+      throw new ProtocolError(CALLBACK_ENDPOINT_ERROR, error.message, {
+        reason: error.reason,
+      });
+    }
+    throw new ProtocolError(
+      error.kind === 'invalid' ? ProtocolErrorCode.InvalidParams : ProtocolErrorCode.InvalidRequest,
+      error.message,
+    );
+  }
 }
