@@ -1,0 +1,287 @@
+import { describe, expect, it } from 'vitest';
+import { ApiRequestError, type HttpClient } from '../http-client.js';
+import type { GenerationSnapshot } from './generation-events.js';
+import { EventsService, type SubscribeRequest, subscriptionId } from './subscriptions.js';
+import { signatureHeader, type WebhookTransport } from './webhook-delivery.js';
+
+const SECRET = `whsec_${Buffer.alloc(32, 1).toString('base64')}`;
+const NEW_SECRET = `whsec_${Buffer.alloc(32, 2).toString('base64')}`;
+const URL_A = 'https://chatgpt.example/events/a';
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const T0 = Date.parse('2026-12-09T12:00:00.000Z');
+
+type Headers = {
+  'webhook-id': string;
+  'webhook-timestamp': string;
+  'webhook-signature': string;
+  'X-MCP-Subscription-Id': string;
+};
+type Delivery = { headers: Headers; body: Record<string, unknown>; raw: string };
+
+function nth<T>(items: readonly T[], index: number): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`no item ${index}`);
+  return item;
+}
+
+/** A ChatGPT callback that echoes challenges, and an API whose generations a test edits. */
+function harness(options: { status?: () => number } = {}) {
+  let now = T0;
+  const generations = new Map<string, GenerationSnapshot>();
+  const deliveries: Delivery[] = [];
+  const verifications: string[] = [];
+  const tokens: string[] = [];
+  let refuse: number | undefined;
+  const transport: WebhookTransport = async ({ headers: sent, body }) => {
+    const headers = sent as Headers;
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (parsed.type === 'verification') {
+      verifications.push(headers['X-MCP-Subscription-Id']);
+      return { status: 200, body: JSON.stringify({ challenge: parsed.challenge }) };
+    }
+    deliveries.push({ headers, body: parsed, raw: body });
+    return { status: options.status?.() ?? 200, body: '' };
+  };
+  const apiFor = (token: string): HttpClient => ({
+    async request(_method, path, request) {
+      tokens.push(token);
+      if (refuse) throw new ApiRequestError('refused', refuse);
+      if (path === '/v2/generations') {
+        const project = request?.query?.projectId;
+        return [...generations.values()]
+          .filter((g) => !project || g.projectId === project)
+          .sort((a, b) => Date.parse(b.createdAt ?? '') - Date.parse(a.createdAt ?? ''));
+      }
+      const found = generations.get(path.split('/').pop() ?? '');
+      if (!found) throw new ApiRequestError('not found', 404);
+      return found;
+    },
+  });
+  const service = new EventsService({
+    baseUrl: 'https://api.example',
+    transport,
+    apiFor,
+    now: () => now,
+    sleep: async () => {},
+  });
+  const put = (
+    n: number,
+    status: string,
+    createdOffset = 0,
+    extra: Partial<GenerationSnapshot> = {},
+  ) =>
+    generations.set(id(n), {
+      id: id(n),
+      status,
+      createdAt: new Date(T0 + createdOffset).toISOString(),
+      model: 'lipsync-2',
+      outputUrl: status === 'COMPLETED' ? `https://cdn.example/${n}.mp4` : null,
+      ...extra,
+    });
+  const request = (overrides: Partial<SubscribeRequest> = {}): SubscribeRequest => ({
+    owner: 'owner-1',
+    token: 'token-1',
+    tokenExpiresAt: Math.floor(T0 / 1000) + 3600,
+    name: 'generation.completed',
+    arguments: {},
+    url: URL_A,
+    secret: SECRET,
+    ...overrides,
+  });
+  const advance = async (ms = 15_000) => {
+    now += ms;
+    await service.tick();
+  };
+  return {
+    service,
+    put,
+    request,
+    advance,
+    deliveries,
+    verifications,
+    tokens,
+    refuse: (status?: number) => {
+      refuse = status;
+    },
+  };
+}
+
+describe('EventsService', () => {
+  it('verifies the callback, then announces a generation that was running when subscribed', async () => {
+    const h = harness();
+    h.put(1, 'PROCESSING', -60_000);
+    h.put(2, 'COMPLETED', -120_000);
+    const result = await h.service.subscribe(h.request());
+    expect(result.id).toBe(subscriptionId('owner-1', URL_A, 'generation.completed', {}));
+    expect(h.verifications).toEqual([result.id]);
+    expect(result.truncated).toBe(false);
+
+    await h.service.tick();
+    expect(h.deliveries).toEqual([]);
+    h.put(1, 'COMPLETED', -60_000);
+    await h.advance();
+
+    expect(h.deliveries).toHaveLength(1);
+    const delivery = nth(h.deliveries, 0);
+    expect(delivery.body).toMatchObject({
+      name: 'generation.completed',
+      data: {
+        generation_id: id(1),
+        status: 'COMPLETED',
+        output_url: 'https://cdn.example/1.mp4',
+        error: null,
+      },
+    });
+    expect(delivery.headers['webhook-id']).toBe(delivery.body.eventId);
+    expect(delivery.headers['X-MCP-Subscription-Id']).toBe(result.id);
+    expect(delivery.headers['webhook-signature']).toBe(
+      signatureHeader(
+        [SECRET],
+        delivery.headers['webhook-id'],
+        Number(delivery.headers['webhook-timestamp']),
+        delivery.raw,
+      ),
+    );
+
+    await h.advance();
+    expect(h.deliveries).toHaveLength(1);
+  });
+
+  it('is idempotent: a refresh keeps one subscription, skips re-verifying and takes the new token', async () => {
+    const h = harness();
+    const first = await h.service.subscribe(h.request());
+    const again = await h.service.subscribe(h.request({ token: 'token-2', secret: NEW_SECRET }));
+    expect(again.id).toBe(first.id);
+    expect(h.service.size).toBe(1);
+    expect(h.verifications).toHaveLength(1);
+
+    h.put(3, 'PROCESSING', 1_000);
+    await h.service.tick();
+    h.put(3, 'FAILED', 1_000, { error: 'No face detected', errorCode: 'no_face' });
+    await h.advance();
+    expect(h.tokens.every((token) => token === 'token-2')).toBe(true);
+    // During the rotation overlap both secrets sign.
+    expect(nth(h.deliveries, 0).headers['webhook-signature'].split(' ')).toHaveLength(2);
+    expect(nth(h.deliveries, 0).body.data).toMatchObject({
+      status: 'FAILED',
+      error_code: 'no_face',
+    });
+  });
+
+  it('asks for a refresh before the access token expires', async () => {
+    const h = harness();
+    const result = await h.service.subscribe(
+      h.request({ tokenExpiresAt: Math.floor(T0 / 1000) + 20 * 60, ttlMs: null }),
+    );
+    expect(Date.parse(result.refreshBefore)).toBe(T0 + 15 * 60_000);
+  });
+
+  it('resumes from the cursor after a restart, without losing a generation in flight', async () => {
+    const before = harness();
+    before.put(1, 'PROCESSING', -60_000);
+    await before.service.subscribe(before.request());
+    await before.service.tick();
+    const cursor = (await before.service.subscribe(before.request())).cursor;
+
+    const after = harness();
+    after.put(1, 'COMPLETED', -60_000);
+    after.put(2, 'COMPLETED', -600_000);
+    const resumed = await after.service.subscribe(after.request({ cursor }));
+    expect(resumed.truncated).toBe(false);
+    await after.service.tick();
+    expect(
+      after.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toEqual([id(1)]);
+  });
+
+  it('reports a cursor it cannot read as truncated', async () => {
+    const h = harness();
+    expect((await h.service.subscribe(h.request({ cursor: 'garbage' }))).truncated).toBe(true);
+  });
+
+  it('watches one named generation, even if it already finished', async () => {
+    const h = harness();
+    h.put(5, 'COMPLETED', -600_000);
+    h.put(6, 'COMPLETED', 1_000);
+    await h.service.subscribe(h.request({ arguments: { generation_id: id(5) } }));
+    await h.service.tick();
+    expect(
+      h.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toEqual([id(5)]);
+  });
+
+  it('filters to a project', async () => {
+    const h = harness();
+    const project = id(100);
+    await h.service.subscribe(h.request({ arguments: { project_id: project } }));
+    await h.service.tick();
+    h.put(7, 'COMPLETED', 1_000, { projectId: id(101) });
+    h.put(8, 'COMPLETED', 1_000, { projectId: project });
+    await h.advance();
+    expect(
+      h.deliveries.map((d) => (d.body.data as { generation_id: string }).generation_id),
+    ).toEqual([id(8)]);
+  });
+
+  it('pauses when the API refuses the token, until a refresh', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    h.refuse(401);
+    await h.advance();
+    const reads = h.tokens.length;
+    h.refuse(undefined);
+    await h.advance();
+    expect(h.tokens).toHaveLength(reads);
+    await h.service.subscribe(h.request({ token: 'token-3' }));
+    await h.advance();
+    expect(h.tokens.at(-1)).toBe('token-3');
+  });
+
+  it('drops a subscription the callback answers 410 for', async () => {
+    const h = harness({ status: () => 410 });
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    h.put(9, 'COMPLETED', 1_000);
+    await h.advance();
+    expect(h.service.size).toBe(0);
+  });
+
+  it('retries a failed delivery with the same event id, then stops', async () => {
+    const h = harness({ status: () => 503 });
+    await h.service.subscribe(h.request());
+    await h.service.tick();
+    h.put(10, 'COMPLETED', 1_000);
+    await h.advance();
+    expect(h.deliveries).toHaveLength(4);
+    expect(new Set(h.deliveries.map((d) => d.body.eventId)).size).toBe(1);
+  });
+
+  it('expires a subscription that is never refreshed', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request());
+    await h.advance(2 * 60 * 60_000);
+    expect(h.service.size).toBe(0);
+  });
+
+  it('unsubscribes idempotently', async () => {
+    const h = harness();
+    await h.service.subscribe(h.request());
+    h.service.unsubscribe('owner-1', 'generation.completed', {}, URL_A);
+    h.service.unsubscribe('owner-1', 'generation.completed', {}, URL_A);
+    expect(h.service.size).toBe(0);
+  });
+
+  it('limits subscriptions per account', async () => {
+    const h = harness();
+    for (let n = 0; n < 10; n += 1) {
+      await h.service.subscribe(h.request({ arguments: { generation_id: id(n) } }));
+    }
+    await expect(
+      h.service.subscribe(h.request({ arguments: { generation_id: id(99) } })),
+    ).rejects.toThrow(/At most 10/);
+    await expect(
+      h.service.subscribe(h.request({ owner: 'owner-2', arguments: { generation_id: id(99) } })),
+    ).resolves.toBeDefined();
+  });
+});

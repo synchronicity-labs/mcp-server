@@ -1,0 +1,123 @@
+import type { McpServer } from '@modelcontextprotocol/server';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { getAuthOwner, getAuthToken } from '../auth/async-context.js';
+import {
+  GENERATION_COMPLETED,
+  GENERATION_COMPLETED_DEFINITION,
+  generationEventArguments,
+} from './generation-events.js';
+import { type EventsService, SubscribeError } from './subscriptions.js';
+import { secretKey, validCallbackUrl } from './webhook-delivery.js';
+
+/**
+ * events/list, events/subscribe and events/unsubscribe (OpenAI MCP Events), on the same
+ * authenticated endpoint as the tools. Registered only for ChatGPT sessions while the
+ * feature flag is on; every other client keeps the server it had. See docs/mcp-events.md.
+ */
+
+// JSON-RPC error OpenAI defines for a callback that fails verification.
+export const CALLBACK_ENDPOINT_ERROR = -32015;
+
+const listParams = z.looseObject({ cursor: z.string().max(1024).optional() });
+const deliveryUrl = z.string().max(2048);
+const subscribeParams = z.looseObject({
+  name: z.string().max(200),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  delivery: z.looseObject({
+    mode: z.literal('webhook'),
+    url: deliveryUrl,
+    secret: z.string().max(200),
+  }),
+  cursor: z.string().max(16_384).nullable().optional(),
+  ttlMs: z.number().int().positive().nullable().optional(),
+});
+const unsubscribeParams = z.looseObject({
+  name: z.string().max(200),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  delivery: z.looseObject({ mode: z.literal('webhook'), url: deliveryUrl }),
+});
+
+const invalid = (message: string) => new ProtocolError(ProtocolErrorCode.InvalidParams, message);
+
+function caller(): { owner: string; token: string } {
+  const owner = getAuthOwner();
+  const token = getAuthToken();
+  if (!owner || !token) {
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidRequest,
+      'A signed-in Sync account is required.',
+    );
+  }
+  return { owner, token };
+}
+
+function eventArguments(name: string, args: Record<string, unknown> | undefined) {
+  if (name !== GENERATION_COMPLETED) throw invalid(`Unknown event: ${name}`);
+  const parsed = generationEventArguments.safeParse(args ?? {});
+  if (!parsed.success) {
+    throw invalid(`Invalid arguments for ${name}: use project_id and generation_id (UUIDs) only.`);
+  }
+  return parsed.data;
+}
+
+function callbackUrl(value: string): string {
+  const url = validCallbackUrl(value);
+  if (!url) throw invalid('delivery.url must be a public HTTPS URL without credentials.');
+  return url;
+}
+
+export function registerEventHandlers(server: McpServer, events: EventsService): void {
+  // The SDK's capability type predates the events extension.
+  server.server.registerCapabilities({ events: {} } as Parameters<
+    typeof server.server.registerCapabilities
+  >[0]);
+  server.server.setRequestHandler('events/list', { params: listParams }, () => {
+    caller();
+    return { events: [GENERATION_COMPLETED_DEFINITION] };
+  });
+  server.server.setRequestHandler(
+    'events/subscribe',
+    { params: subscribeParams },
+    async (params, ctx) => {
+      const { owner, token } = caller();
+      const args = eventArguments(params.name, params.arguments);
+      const url = callbackUrl(params.delivery.url);
+      if (!secretKey(params.delivery.secret)) {
+        throw invalid('delivery.secret must be whsec_ followed by 24 to 64 base64 bytes.');
+      }
+      try {
+        return await events.subscribe({
+          owner,
+          token,
+          tokenExpiresAt: ctx.http?.authInfo?.expiresAt,
+          name: params.name,
+          arguments: args,
+          url,
+          secret: params.delivery.secret,
+          cursor: params.cursor,
+          ttlMs: params.ttlMs,
+        });
+      } catch (error) {
+        if (!(error instanceof SubscribeError)) throw error;
+        if (error.kind === 'callback') {
+          throw new ProtocolError(CALLBACK_ENDPOINT_ERROR, error.message, {
+            reason: error.reason,
+          });
+        }
+        throw new ProtocolError(
+          error.kind === 'invalid'
+            ? ProtocolErrorCode.InvalidParams
+            : ProtocolErrorCode.InvalidRequest,
+          error.message,
+        );
+      }
+    },
+  );
+  server.server.setRequestHandler('events/unsubscribe', { params: unsubscribeParams }, (params) => {
+    const { owner } = caller();
+    const args = eventArguments(params.name, params.arguments);
+    events.unsubscribe(owner, params.name, args, callbackUrl(params.delivery.url));
+    return {};
+  });
+}
