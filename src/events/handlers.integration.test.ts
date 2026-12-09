@@ -49,24 +49,28 @@ async function connect(clientName: string, events: boolean) {
 }
 
 describe('MCP Events handlers', () => {
-  it('advertises events and lists generation.completed to ChatGPT when the flag is on', async () => {
-    const { capabilities, request, close } = await connect('openai-mcp', true);
-    try {
-      expect(capabilities()).toHaveProperty('events');
-      const listed = await request('events/list');
-      expect(listed.events).toEqual(
-        ['generation.completed', 'batch.completed'].map((name) =>
-          expect.objectContaining({
-            name,
-            delivery: ['webhook'],
-            inputSchema: expect.objectContaining({ additionalProperties: false }),
-          }),
-        ),
-      );
-    } finally {
-      await close();
-    }
-  });
+  // openai-mcp is the publisher's scan; ChatGPT Work chats connect as openai-mcp (codex).
+  it.each(['openai-mcp', 'openai-mcp (codex)'])(
+    'advertises and lists both events to %s when the flag is on',
+    async (clientName) => {
+      const { capabilities, request, close } = await connect(clientName, true);
+      try {
+        expect(capabilities()).toHaveProperty('events');
+        const listed = await request('events/list');
+        expect(listed.events).toEqual(
+          ['generation.completed', 'batch.completed'].map((name) =>
+            expect.objectContaining({
+              name,
+              delivery: ['webhook'],
+              inputSchema: expect.objectContaining({ additionalProperties: false }),
+            }),
+          ),
+        );
+      } finally {
+        await close();
+      }
+    },
+  );
 
   it('rejects a bad secret or callback before contacting anything', async () => {
     const { request, close } = await connect('openai-mcp', true);
@@ -109,8 +113,8 @@ describe('MCP Events handlers', () => {
     ['claude-ai', true],
     ['claude-code', true],
     ['cursor', true],
-    ['openai-mcp (codex)', true],
     ['openai-mcp', false],
+    ['openai-mcp (codex)', false],
   ])('leaves %s (flag %s) without events', async (clientName, flag) => {
     const { capabilities, request, close } = await connect(clientName, flag);
     try {

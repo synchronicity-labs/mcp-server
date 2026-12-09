@@ -13,9 +13,11 @@ check.
 ## Turning it on
 
 Off by default. `SYNC_MCP_EVENTS=true` on the hosted server turns it on. Even then, only
-sessions whose client resolves to the `chatgpt` profile (`src/client-profile.ts`) get
-the `events` capability and the `events/*` methods. Claude, Cursor, Codex, the generic
-profile and stdio never see them, and `tools/list` is the same with the flag on or off.
+sessions whose client resolves to the `chatgpt` or `codex` profile (`src/client-profile.ts`)
+get the `events` capability and the `events/*` methods. ChatGPT Work chats connect as
+`openai-mcp (codex)`, the `codex` profile; the publisher's scan connects as `openai-mcp`.
+Claude, Cursor, the generic profile and stdio never see them, and `tools/list` is the same
+with the flag on or off.
 
 OpenAI supports events only in Work chats on ChatGPT web, the desktop app with Cloud
 selected, and dots.

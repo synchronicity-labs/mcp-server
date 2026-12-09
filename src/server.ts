@@ -1810,9 +1810,14 @@ export async function createMcpServerFactory(config: SyncMcpConfig): Promise<{
   };
 }
 
-/** MCP Events for ChatGPT sessions only; Claude, Cursor and the rest keep their server. */
+/**
+ * MCP Events for ChatGPT sessions only; Claude, Cursor and the rest keep their server.
+ * ChatGPT Work chats connect as `openai-mcp (codex)`, the codex profile, and the
+ * publisher's scan as `openai-mcp`; both need the methods.
+ */
 function registerChatgptEvents(server: McpServer, events?: EventsService, clientName?: string) {
-  if (events && resolveClientProfile(clientName).name === 'chatgpt')
+  const profile = resolveClientProfile(clientName).name;
+  if (events && (profile === 'chatgpt' || profile === 'codex'))
     registerEventHandlers(server, events);
 }
 
