@@ -9,6 +9,7 @@ import {
   relayUploadTool,
 } from './app-upload-relay.js';
 import { runWithAuth } from './auth/async-context.js';
+import { uploadRuntime } from './upload-runtime.js';
 
 const upstreamAddress = vi.hoisted(() => ({ port: 0 }));
 vi.mock('node:https', async () => {
@@ -217,4 +218,51 @@ it('counts grants still waiting on the API, so overlapping calls cannot pass the
     MAX_UPLOAD_TICKETS_PER_OWNER,
   );
   expect(settled.filter((result) => result.status === 'rejected')).toHaveLength(4);
+});
+
+it('counts a relayed upload against its owner’s upload share', async () => {
+  const run = vi.spyOn(uploadRuntime, 'run').mockResolvedValue(undefined);
+  const app = express();
+  app.put('/app-upload', appUploadHandler);
+  const listener = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const origin = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const tool = relayUploadTool(
+    {
+      name: 'assets_create-upload-url',
+      inputSchema: {},
+      description: '',
+      handler: async () => ({
+        uploadUrl: 'https://storage.fixture.invalid/signed',
+        url: 'https://cdn.fixture.invalid/file',
+        expiresIn: 3600,
+      }),
+    },
+    origin,
+    'https://storage.fixture.invalid',
+  );
+  try {
+    const signed = z
+      .object({ uploadUrl: z.string() })
+      .parse(
+        await runWithAuth(
+          'token',
+          undefined,
+          () => tool.handler({ size: 5, contentType: 'video/mp4' }),
+          'owner-a',
+        ),
+      );
+    const response = await fetch(signed.uploadUrl, {
+      method: 'PUT',
+      body: 'hello',
+      headers: { 'Content-Type': 'video/mp4' },
+    });
+    expect(response.status).toBe(204);
+    expect(run).toHaveBeenCalledWith(
+      expect.any(Function),
+      expect.objectContaining({ owner: 'owner-a' }),
+    );
+  } finally {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+  }
 });

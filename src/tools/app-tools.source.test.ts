@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from 'undici';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runWithAuth } from '../auth/async-context.js';
 import type { HttpClient } from '../http-client.js';
 import { routeUploadSourceToFixture } from '../test-fixtures/upload-source.js';
 import { UploadRuntime } from '../upload-runtime.js';
@@ -310,6 +311,17 @@ describe('upload source destination enforcement at the tool boundary', () => {
     } finally {
       Object.defineProperty(process, 'versions', { value: versions });
     }
+  });
+
+  it('counts a ChatGPT file upload against its owner’s upload share', async () => {
+    const { upload, request, runtime } = setup();
+    stageStorage(request);
+    const run = vi.spyOn(runtime, 'run');
+    await runWithAuth('token', undefined, () => upload('http://uploads.test/source'), 'owner-a');
+    expect(run).toHaveBeenCalledWith(
+      expect.any(Function),
+      expect.objectContaining({ owner: 'owner-a' }),
+    );
   });
 
   it('releases a timed-out source connection while DNS is still pending', async () => {

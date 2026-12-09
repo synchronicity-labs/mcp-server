@@ -7,6 +7,7 @@ import { Readable, Transform } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
+import { getAuthOwner } from '../auth/async-context.js';
 import type { HttpClient } from '../http-client.js';
 import type { UploadRuntime } from '../upload-runtime.js';
 import { createUploadSourceDispatcher, validatedUploadSourceUrl } from '../upload-source.js';
@@ -309,7 +310,7 @@ export async function uploadMediaAsset(
   return runtime.run(
     (uploadSignal) =>
       rehostUpload(httpClient, fileParam, kind, runtime, uploadSignal, assetDetails),
-    { signal },
+    { signal, owner: getAuthOwner() },
   );
 }
 

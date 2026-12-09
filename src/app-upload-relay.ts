@@ -180,7 +180,7 @@ export const appUploadHandler: RequestHandler = async (req, res) => {
         await Promise.all([pipeline(req, bounded, upstream, { signal }), response]);
         uploadRuntime.recordUploadedBytes(size);
       },
-      { signal: controller.signal },
+      { signal: controller.signal, owner: ticket.owner },
     );
     res.status(204).end();
   } catch {
