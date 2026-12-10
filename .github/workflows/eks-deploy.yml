@@ -41,7 +41,7 @@ jobs:
       DEV_HOST: ${{ vars.EKS_TEST_HOSTNAME }}
       READINESS: ${{ vars.EKS_READINESS_RECORD }}
       WEST_READINESS: ${{ vars.EKS_USW1_READINESS_RECORD }}
-      TARGET_GROUP: ${{ vars.EKS_TARGET_GROUP_ARN }}
+      EAST_CERTIFICATE: ${{ vars.EKS_CERTIFICATE_ARN }}
       WEST_TARGET_GROUP: ${{ vars.EKS_USW1_TARGET_GROUP_ARN }}
       ARGOCD_SERVER: argocd.ops.sync-internal.com
       ARGOCD_OPTS: --grpc-web
@@ -90,15 +90,19 @@ jobs:
           ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
         run: |
           : "${ARGOCD_AUTH_TOKEN:?Configure a scoped Argo token}"
-          if [ "$EKS_ENVIRONMENT" = production-usw1 ]; then
-            READINESS="$WEST_READINESS"
-            TARGET_GROUP="$WEST_TARGET_GROUP"
-          fi
-          if [ "$EKS_ENVIRONMENT" = dev ]; then
-            edge=(--host "$DEV_HOST")
-          else
-            edge=(--target-group "$TARGET_GROUP" --acceptance deploy/eks-dev-acceptance.json)
-          fi
+          case "$EKS_ENVIRONMENT" in
+            dev)
+              edge=(--host "$DEV_HOST")
+              ;;
+            production)
+              edge=(--certificate-arn "$EAST_CERTIFICATE" --acceptance deploy/eks-dev-acceptance.json)
+              ;;
+            production-usw1)
+              READINESS="$WEST_READINESS"
+              edge=(--target-group "$WEST_TARGET_GROUP" --acceptance deploy/eks-dev-acceptance.json)
+              ;;
+            *) exit 1 ;;
+          esac
           python scripts/eks/release.py deploy --environment "$EKS_ENVIRONMENT" \
             --source "$SOURCE_SHA" --digest "$IMAGE_DIGEST" --revision "$MANIFEST_SHA" \
             --build-run "$BUILD_RUN_ID" --manifest-root "$RUNNER_TEMP/mcp-manifests" \

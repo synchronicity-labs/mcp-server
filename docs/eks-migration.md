@@ -25,13 +25,14 @@ public origin until cross-region recovery has its own acceptance.
 | --- | --- |
 | Namespace | Confirm the existing `sync-api` namespace in each target. Argo owns only the MCP workload and its resources in that namespace, including its Services and non-privileged service account. Verify pod-to-pod TCP 3002 and cluster DNS for the internal headless peer Service. |
 | Image delivery | Use the ECR repository `428519446578.dkr.ecr.us-east-1.amazonaws.com/sync-product/mcp-server`. Verify node pull access and use the existing scoped GitHub OIDC process for publication and delivery verification. Builds publish a unique tag per run attempt and deployments use the verified image digest. |
-| GitHub environments | Configure `eks-dev` and `eks-production` to accept only `main` and require reviewers. Prevent self-review for production. Set `EKS_PUBLISH_ROLE_ARN` for the dev/image workflow and `EKS_READ_ROLE_ARN` for deployment. The read role needs ECR reads and production target group discovery. Bind the OIDC trust to this repo and environment. |
+| GitHub environments | Configure `eks-dev` and `eks-production` to accept only `main` and require reviewers. Prevent self-review for production. Set `EKS_PUBLISH_ROLE_ARN` for the dev/image workflow and `EKS_READ_ROLE_ARN` for deployment. The read role needs ECR reads and target group discovery for West. Bind the OIDC trust to this repo and environment. |
 | Argo | Use the private `argocd.ops.sync-internal.com` endpoint through the existing CI Tailscale identity (`TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`, `tag:ci`). Verify the endpoint is reachable from the protected workflow. Use the existing scoped deployment credential mechanism for `ARGOCD_AUTH_TOKEN` and limit it to the MCP applications, intended destinations and repository. |
 | Dev networking | Set `EKS_TEST_HOSTNAME` to the approved dev host under `dev.sync-internal.com`. The dev Ingress uses the ALB controller and ExternalDNS. |
-| Production networking | Platform provisions the regional AWS origins through Terraform. Each origin needs an HTTPS listener with a regional ACM certificate covering `mcp.sync.so`, Cloudflare Full (strict) TLS and Cloudflare-only public ingress. Give MCP its own HTTP IP target group with `/health`, a 60-second drain and ALB-to-pod TCP 3002 access. Supply its ARN as `EKS_TARGET_GROUP_ARN` for East and `EKS_USW1_TARGET_GROUP_ARN` for West. Argo binds the Service to that group. Confirm separate staging origin routes and that the production hostname still goes to Porter. |
+| East networking | Argo deploys the `sync-mcp-origin` Service and the AWS Load Balancer Controller creates the NLB and its IP target group, following the Product API pattern. Set `EKS_CERTIFICATE_ARN` in `eks-production` to an issued ACM certificate in Product `us-east-1` covering `mcp.sync.so`. The Service terminates TLS on 443, checks `/health` on the pods and restricts public ingress to the same Cloudflare IPv4 ranges as the API. Cloudflare uses Full (strict) TLS and the hostname is managed separately. |
+| West networking | Argo binds the Service to the existing Terraform-managed IP target group. Set `EKS_USW1_TARGET_GROUP_ARN` for the HTTP target group with `/health`, a 60-second drain and ALB-to-pod TCP 3002 access. The HTTPS listener uses a certificate covering `mcp.sync.so` in `us-west-1` with Cloudflare Full (strict) TLS and Cloudflare-only public ingress. |
 | Runtime configuration | Provision `sync-mcp-config` with only `DOPPLER_TOKEN`, using a service token for the matching MCP Doppler configuration. The pod fetches its runtime configuration on startup, preserving deployment-owned settings. Match the active Porter OAuth, app, upload and telemetry settings privately. Verify DNS and HTTPS egress to Doppler, the Sync API, storage and required providers. |
 | Observability | Verify MCP logs arrive in Better Stack and the workload is visible in Grafana/Container Insights. Test alert delivery for readiness, restarts/OOM, latency and HTTP errors. Review CPU, memory and ephemeral storage during the soak and verify that the EKS upload limits cover the supported production flow. |
-| Readiness records | Set `EKS_READINESS_RECORD` in dev and production and `EKS_USW1_READINESS_RECORD` for West. Each record links to the reviewed evidence for the corresponding target. Include origin ownership, exact target group ARN, TLS/staging route, configuration and monitoring. The deployment checks the reference format and verifies the target group; operators verify the actual evidence. |
+| Readiness records | Set `EKS_READINESS_RECORD` in dev and production and `EKS_USW1_READINESS_RECORD` for West. Each record links to the reviewed evidence for the corresponding target. Include origin ownership, the East certificate ARN or West target group ARN, TLS/staging route, configuration and monitoring. The workflow checks the reference format and regional resource identifier. Operators verify the actual evidence and certificate hostname. |
 
 For read-only discovery, use the exact Product kubeconfig and credentials.
 
@@ -94,7 +95,10 @@ python3 -m venv .cache/eks-python
    ```
 
 6. Stage East and West with the same digest after dev acceptance. Changes to the
-   delivery configuration invalidate the receipt. Validate each staging origin
+   delivery configuration invalidate the receipt. For East, select a manifest
+   revision containing `sync-mcp-origin`. After sync, get the NLB hostname from
+   that Service's load balancer status. Confirm the production hostname still
+   serves from Porter and validate each staging origin
    through the agreed TLS and host-routing test path. Confirm authenticated
    requests, health and the exact revision; the public issuer stays
    `https://mcp.sync.so` and the upstream stays `https://api.sync.so`. Before
