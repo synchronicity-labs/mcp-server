@@ -3,4 +3,4 @@ kind: Kustomization
 namespace: sync-api
 resources:
 - ../../base
-- target-group-binding.yaml
+- service-loadbalancer.yaml

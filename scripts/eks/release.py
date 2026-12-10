@@ -73,7 +73,7 @@ def validate_acceptance(record, source, digest, manifest_root):
 
 
 def application(env, source, digest, revision, readiness, *, host='', acceptance=None,
-                target_group='', manifest_root=ROOT):
+                target_group='', certificate_arn='', manifest_root=ROOT):
     require(env in CLUSTERS, 'Unknown environment')
     sha(source)
     sha(revision)
@@ -82,7 +82,7 @@ def application(env, source, digest, revision, readiness, *, host='', acceptance
     if env == 'dev':
         require(bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.dev\.sync-internal\.com', host)),
                 'Only a dev staging hostname is allowed')
-        require(not target_group, 'Dev creates its own ALB')
+        require(not target_group and not certificate_arn, 'Dev creates its own ALB')
         edge = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'Ingress',
                 'metadata': {'name': 'sync-mcp', 'annotations': {
                     'external-dns.alpha.kubernetes.io/hostname': host}},
@@ -93,9 +93,18 @@ def application(env, source, digest, revision, readiness, *, host='', acceptance
         require(not host, 'Production hostnames are managed outside the application')
         require(acceptance is not None, 'Production staging requires recorded dev acceptance')
         validate_acceptance(acceptance, source, digest, manifest_root)
-        region = 'us-west-1' if env == 'production-usw1' else 'us-east-1'
+    if env == 'production':
+        require(not target_group, 'East creates its own target group')
         require(bool(re.fullmatch(
-            rf'arn:aws:elasticloadbalancing:{region}:428519446578:targetgroup/[A-Za-z0-9-]+/[0-9a-f]{{16}}',
+            r'arn:aws:acm:us-east-1:428519446578:certificate/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',
+            certificate_arn)), 'East requires a Product ACM certificate ARN in us-east-1')
+        edge = {'apiVersion': 'v1', 'kind': 'Service',
+                'metadata': {'name': 'sync-mcp-origin', 'annotations': {
+                    'service.beta.kubernetes.io/aws-load-balancer-ssl-cert': certificate_arn}}}
+    elif env == 'production-usw1':
+        require(not certificate_arn, 'West uses its provisioned HTTPS listener')
+        require(bool(re.fullmatch(
+            r'arn:aws:elasticloadbalancing:us-west-1:428519446578:targetgroup/[A-Za-z0-9-]+/[0-9a-f]{16}',
             target_group)), 'Production target group must match the selected region and account')
         edge = {'apiVersion': 'elbv2.k8s.aws/v1beta1', 'kind': 'TargetGroupBinding',
                 'metadata': {'name': 'sync-mcp'}, 'spec': {'targetGroupARN': target_group}}
@@ -242,13 +251,14 @@ def main():
     parser.add_argument('--readiness', required=True)
     parser.add_argument('--acceptance', type=Path)
     parser.add_argument('--target-group', default='')
+    parser.add_argument('--certificate-arn', default='')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     manifest_root = args.manifest_root.resolve()
     acceptance = json.loads(args.acceptance.read_text()) if args.acceptance else None
     app = application(args.environment, args.source, args.digest, args.revision,
                       args.readiness, host=args.host, acceptance=acceptance, target_group=args.target_group,
-                      manifest_root=manifest_root)
+                      certificate_arn=args.certificate_arn, manifest_root=manifest_root)
     if args.action == 'deploy':
         require(os.environ.get('GITHUB_REF') == 'refs/heads/main', 'Deploy only from the main workflow')
         require(os.environ.get('GITHUB_REPOSITORY') == GITHUB_REPO, 'Wrong repository')
@@ -260,7 +270,7 @@ def main():
             run('git', 'merge-base', '--is-ancestor', commit, trusted_revision)
         validate_environment(args.environment)
         image_receipt = validate_image(args.source, args.digest, args.build_run)
-        if args.environment != 'dev':
+        if args.environment == 'production-usw1':
             validate_target_group(args.target_group)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / 'application.yaml').write_text(yaml.safe_dump(app, sort_keys=False))
