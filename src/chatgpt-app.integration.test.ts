@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { runWithAuth } from './auth/async-context.js';
+import { loadChatgptApp } from './chatgpt-app.js';
 import type { SyncMcpConfig } from './config.js';
 import { createMcpServerFactory } from './server.js';
 import { renamedToolNotice } from './tool-names.js';
@@ -20,7 +21,7 @@ afterEach(async () => {
   );
 });
 
-async function releaseConfig(initialProjects = false) {
+async function releaseConfig(initialProjects = false, manifestConnectDomains?: string[]) {
   const directory = await mkdtemp(join(tmpdir(), 'sync-chatgpt-release-'));
   directories.push(directory);
   await writeFile(join(directory, 'app.html'), html);
@@ -31,6 +32,7 @@ async function releaseConfig(initialProjects = false) {
       file: 'app.html',
       sha256: digest,
       ...(initialProjects ? { initialProjectsVersion: 1 } : {}),
+      ...(manifestConnectDomains ? { connectDomains: manifestConnectDomains } : {}),
     }),
   );
   vi.stubGlobal('fetch', async () => Response.json({ openapi: '3.0.0', paths: {} }));
@@ -218,6 +220,24 @@ it('rejects a release whose HTML does not match its manifest', async () => {
   const config = await releaseConfig();
   await writeFile(join(config.chatgptApp.directory, 'app.html'), '<html>changed bytes</html>');
   await expect(createMcpServerFactory(config)).rejects.toThrow('SHA256');
+});
+
+it('allows a release the origins its manifest declares, beside the configured ones', async () => {
+  const config = await releaseConfig(false, [
+    'https://o1.ingest.us.sentry.io',
+    'https://uploads.fixture.invalid',
+  ]);
+  const app = await loadChatgptApp(config.chatgptApp);
+  const connect = ['https://uploads.fixture.invalid', 'https://o1.ingest.us.sentry.io'];
+  expect(app?.metadata._meta).toMatchObject({
+    ui: { csp: { connectDomains: connect } },
+    'openai/widgetCSP': { connect_domains: connect },
+  });
+});
+
+it('rejects a release manifest that declares a wildcard connect origin', async () => {
+  const config = await releaseConfig(false, ['https://*.ingest.sentry.io']);
+  await expect(createMcpServerFactory(config)).rejects.toThrow('exact HTTPS origin');
 });
 
 it('rejects wildcard media origins before exposing the app', async () => {
