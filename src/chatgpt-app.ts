@@ -26,6 +26,9 @@ const manifestSchema = z.object({
   version: z.literal(1),
   file: z.literal('app.html'),
   initialProjectsVersion: z.number().int().positive().optional(),
+  // Origins the bundle itself posts to, such as its Sentry ingest host. A
+  // release declares them so only bundles that use an origin are allowed it.
+  connectDomains: originSchema.array().default([]),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
@@ -49,7 +52,12 @@ export async function loadChatgptApp(
   config: SyncMcpConfig['chatgptApp'],
 ): Promise<ChatgptApp | undefined> {
   if (!config) return undefined;
-  const { directory, domain, resourceDomains, connectDomains } = configSchema.parse(config);
+  const {
+    directory,
+    domain,
+    resourceDomains,
+    connectDomains: configured,
+  } = configSchema.parse(config);
   // Recording previews use object URLs; the verified bundle embeds Studio's font.
   // Resource schemes do not expand backend connection origins.
   const resourceSources = [...resourceDomains, 'blob:', 'data:'];
@@ -59,6 +67,7 @@ export async function loadChatgptApp(
   const bytes = await readBounded(join(directory, manifest.file), 8 * 1024 * 1024);
   if (createHash('sha256').update(bytes).digest('hex') !== manifest.sha256)
     throw new Error('ChatGPT app SHA256 does not match its release manifest.');
+  const connectDomains = [...new Set([...configured, ...manifest.connectDomains])];
   return {
     uri: `ui://sync/app-${manifest.sha256}.html`,
     html: new TextDecoder('utf-8', { fatal: true }).decode(bytes),
